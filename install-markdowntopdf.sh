@@ -213,7 +213,6 @@ th { background: #f5f5f5; font-weight: 600; }
 ul, ol { margin: 0.5em 0; padding-left: 1.5em; }
 hr { border: none; border-top: 1px solid #ddd; margin: 1.5em 0; }
 img { max-width: 100%; height: auto; }
-::selection { background: #ffff00; color: #000; }
 CSSEOF
 
 # Add document types to Info.plist
