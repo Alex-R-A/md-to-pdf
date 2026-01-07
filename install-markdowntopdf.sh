@@ -149,222 +149,60 @@ if [[ -d "$APP_DIR" ]]; then
     # lsof failed (no files open) - safe to proceed
 fi
 
-# Build in temp directory for atomic install
-TEMP_APP=$(mktemp -d)/MarkdownToPDF.app
-trap 'rm -rf "$(dirname "$TEMP_APP")"' EXIT
-if ! mkdir -p "$TEMP_APP/Contents/MacOS"; then
-    echo "ERROR: Could not create app bundle directory."
+# Create AppleScript droplet
+TEMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TEMP_DIR"' EXIT
+
+cat > "$TEMP_DIR/md2pdf.applescript" << 'APPLESCRIPT'
+on open theFiles
+    set shellScript to (POSIX path of (path to me)) & "Contents/Resources/convert.sh"
+    repeat with theFile in theFiles
+        set filePath to POSIX path of theFile
+        do shell script quoted form of shellScript & " " & quoted form of filePath
+    end repeat
+end open
+
+on run
+    display dialog "Drop .md files onto this app to convert to PDF." buttons {"OK"} default button "OK"
+end run
+APPLESCRIPT
+
+if ! osacompile -o "$TEMP_DIR/MarkdownToPDF.app" "$TEMP_DIR/md2pdf.applescript"; then
+    echo "ERROR: Failed to compile AppleScript app."
     exit 1
 fi
 
-# Check for Automator stub
-STUB="/System/Library/CoreServices/Automator Application Stub.app/Contents/MacOS/Automator Application Stub"
-if [[ ! -f "$STUB" ]]; then
-    echo "ERROR: Automator Application Stub not found."
-    echo ""
-    echo "Expected location:"
-    echo "  $STUB"
-    echo ""
-    echo "This is a macOS system file. Your macOS installation may be incomplete."
-    exit 1
-fi
+TEMP_APP="$TEMP_DIR/MarkdownToPDF.app"
 
-if ! cp "$STUB" "$TEMP_APP/Contents/MacOS/"; then
-    echo "ERROR: Could not copy Automator Application Stub."
-    exit 1
-fi
+# Create the conversion script
+mkdir -p "$TEMP_APP/Contents/Resources"
+cat > "$TEMP_APP/Contents/Resources/convert.sh" << 'SCRIPT'
+#!/bin/bash
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+cd "${TMPDIR:-/tmp}"
 
-# Create Info.plist
-cat > "$TEMP_APP/Contents/Info.plist" << 'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>CFBundleDocumentTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleTypeExtensions</key>
-			<array>
-				<string>md</string>
-				<string>markdown</string>
-				<string>mdown</string>
-			</array>
-			<key>CFBundleTypeName</key>
-			<string>Markdown</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>LSHandlerRank</key>
-			<string>Default</string>
-		</dict>
-	</array>
-	<key>CFBundleExecutable</key>
-	<string>Automator Application Stub</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.local.markdowntopdf</string>
-	<key>CFBundleInfoDictionaryVersion</key>
-	<string>6.0</string>
-	<key>CFBundleName</key>
-	<string>MarkdownToPDF</string>
-	<key>CFBundlePackageType</key>
-	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
-</dict>
-</plist>
-PLIST
-
-# Create workflow
-cat > "$TEMP_APP/Contents/document.wflow" << 'WFLOW'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>AMApplicationBuild</key>
-	<string>523</string>
-	<key>AMApplicationVersion</key>
-	<string>2.10</string>
-	<key>AMDocumentVersion</key>
-	<string>2</string>
-	<key>actions</key>
-	<array>
-		<dict>
-			<key>action</key>
-			<dict>
-				<key>AMAccepts</key>
-				<dict>
-					<key>Container</key>
-					<string>List</string>
-					<key>Optional</key>
-					<true/>
-					<key>Types</key>
-					<array>
-						<string>com.apple.cocoa.string</string>
-					</array>
-				</dict>
-				<key>AMActionVersion</key>
-				<string>2.0.3</string>
-				<key>AMApplication</key>
-				<array>
-					<string>Automator</string>
-				</array>
-				<key>AMCategory</key>
-				<string>AMCategoryUtilities</string>
-				<key>AMIconName</key>
-				<string>Run_Shell_Script</string>
-				<key>AMName</key>
-				<string>Run Shell Script</string>
-				<key>AMProvides</key>
-				<dict>
-					<key>Container</key>
-					<string>List</string>
-					<key>Types</key>
-					<array>
-						<string>com.apple.cocoa.string</string>
-					</array>
-				</dict>
-				<key>ActionBundlePath</key>
-				<string>/System/Library/Automator/Run Shell Script.action</string>
-				<key>ActionName</key>
-				<string>Run Shell Script</string>
-				<key>ActionParameters</key>
-				<dict>
-					<key>COMMAND_STRING</key>
-					<string>export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-
-css_path="$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css"
-errlog=$(mktemp "${TMPDIR:-/tmp}/md2pdf.XXXXXX") || {
-    osascript -e 'display dialog "Failed to create temp file" buttons {"OK"} with icon stop'
-    exit 1
-}
-trap 'rm -f "$errlog"' EXIT
+css_path="$(dirname "$0")/md2pdf.css"
 
 for f in "$@"; do
     out="${f%.*}.pdf"
-
-    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --css="$css_path" -f markdown+gfm_auto_identifiers 2>"$errlog"; then
+    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --css="$css_path" -f markdown+gfm_auto_identifiers 2>/tmp/md2pdf_err.log; then
         open -a Preview "$out"
     else
-        errmsg=$(head -c 500 "$errlog" | tr -d '\000-\011\013-\037' | sed 's/[\"\\]/\\&/g')
-        osascript -e "display dialog \"PDF conversion failed:
-$errmsg\" buttons {\"OK\"} with icon stop"
+        errmsg=$(head -c 500 /tmp/md2pdf_err.log | tr -d '\000-\011\013-\037')
+        osascript -e "display dialog \"PDF conversion failed: $errmsg\" buttons {\"OK\"} with icon stop"
     fi
-done</string>
-					<key>CheckedForReceivedInput</key>
-					<true/>
-					<key>inputMethod</key>
-					<integer>1</integer>
-					<key>shell</key>
-					<string>/bin/bash</string>
-					<key>source</key>
-					<string></string>
-				</dict>
-				<key>BundleIdentifier</key>
-				<string>com.apple.RunShellScript</string>
-				<key>CFBundleVersion</key>
-				<string>2.0.3</string>
-				<key>CanShowSelectedItemsWhenRun</key>
-				<false/>
-				<key>CanShowWhenRun</key>
-				<true/>
-				<key>Category</key>
-				<array>
-					<string>AMCategoryUtilities</string>
-				</array>
-				<key>Class Name</key>
-				<string>RunShellScriptAction</string>
-				<key>InputUUID</key>
-				<string>0A0C4723-1B91-4B88-B68A-37C9D0E4E5A7</string>
-				<key>Keywords</key>
-				<array>
-					<string>Shell</string>
-					<string>Script</string>
-					<string>Command</string>
-					<string>Run</string>
-					<string>Unix</string>
-				</array>
-				<key>OutputUUID</key>
-				<string>E8F1B9C3-2A5F-4D9E-8C1A-6B2F3E4D5C6A</string>
-				<key>UUID</key>
-				<string>D3F2A1B0-9C8E-7D6F-5A4B-3C2D1E0F9A8B</string>
-				<key>UnlocalizedApplications</key>
-				<array>
-					<string>Automator</string>
-				</array>
-				<key>arguments</key>
-				<dict/>
-				<key>isViewVisible</key>
-				<integer>1</integer>
-				<key>location</key>
-				<string>309.000000:253.000000</string>
-				<key>nibPath</key>
-				<string>/System/Library/Automator/Run Shell Script.action/Contents/Resources/Base.lproj/main.nib</string>
-			</dict>
-			<key>isViewVisible</key>
-			<integer>1</integer>
-		</dict>
-	</array>
-	<key>connectors</key>
-	<dict/>
-	<key>workflowMetaData</key>
-	<dict>
-		<key>workflowTypeIdentifier</key>
-		<string>com.apple.Automator.application</string>
-	</dict>
-</dict>
-</plist>
-WFLOW
+done
+SCRIPT
+chmod +x "$TEMP_APP/Contents/Resources/convert.sh"
 
-# Create CSS file in app bundle
-mkdir -p "$TEMP_APP/Contents/Resources"
+# Create CSS file
 cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
 body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 8pt; line-height: 1.5; }
 h1, h2, h3, h4, h5, h6 { margin-top: 1.2em; margin-bottom: 0.5em; font-weight: 600; }
 h1 { font-size: 16pt; } h2 { font-size: 13pt; } h3 { font-size: 11pt; }
 h4, h5, h6 { font-size: 9pt; }
 code, pre { font-family: "SF Mono", Menlo, monospace; font-size: 7pt; }
-pre { background: #f5f5f5; padding: 8px; border-radius: 4px; overflow-x: auto; }
+pre { background: #f5f5f5; padding: 8px; border-radius: 4px; }
 code { background: #f0f0f0; padding: 1px 4px; border-radius: 2px; }
 pre code { background: none; padding: 0; }
 a { color: #0066cc; text-decoration: underline; }
@@ -377,11 +215,27 @@ hr { border: none; border-top: 1px solid #ddd; margin: 1.5em 0; }
 img { max-width: 100%; height: auto; }
 CSSEOF
 
+# Add document types to Info.plist
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$TEMP_APP/Contents/Info.plist" 2>/dev/null
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string md" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:1 string markdown" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:2 string mdown" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Markdown" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Default" "$TEMP_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist"
+
 # Verify temp app was created correctly
-if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/document.wflow" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]]; then
+if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/convert.sh" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]]; then
     echo "ERROR: Failed to create app bundle files."
     exit 1
 fi
+
+# Sign the app
+codesign --force --deep --sign - "$TEMP_APP"
 
 # Atomic swap: remove old app and move new one into place
 rm -rf "$APP_DIR"
