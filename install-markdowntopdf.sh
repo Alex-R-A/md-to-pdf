@@ -396,15 +396,31 @@ if ! /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices
     echo "The app should still work, but you may need to set it as default manually."
 fi
 
+# Install duti if needed (for setting default file associations)
+if ! command -v duti &> /dev/null; then
+    echo "Installing duti..."
+    if ! brew install duti; then
+        echo "WARNING: Could not install duti. You may need to set default app manually."
+    fi
+fi
+
+# Set as default handler for markdown files
+if command -v duti &> /dev/null; then
+    echo "Setting MarkdownToPDF as default for .md files..."
+    duti -s com.local.markdowntopdf .md all
+    duti -s com.local.markdowntopdf .markdown all
+    duti -s com.local.markdowntopdf .mdown all
+fi
+
 echo ""
 echo "=== Installation Complete ==="
 echo ""
 echo "MarkdownToPDF installed to: $APP_DIR"
 echo ""
-echo "To set as default for .md files:"
+echo "Double-click any .md file to convert and view as PDF."
+echo ""
+echo "If .md files don't open with MarkdownToPDF automatically:"
 echo "  1. Right-click any .md file in Finder"
 echo "  2. Select 'Get Info'"
 echo "  3. Under 'Open with:', choose 'MarkdownToPDF'"
 echo "  4. Click 'Change All...'"
-echo ""
-echo "Then double-click any .md file to convert and view as PDF."
