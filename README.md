@@ -15,10 +15,11 @@ bash install-markdowntopdf.sh
 
 The installer will:
 1. Install Homebrew (if not present)
-2. Install pandoc and weasyprint via Homebrew
+2. Install pandoc, weasyprint, and duti via Homebrew
 3. Create `~/Applications/MarkdownToPDF.app`
+4. Set MarkdownToPDF as the default handler for `.md`, `.markdown`, and `.mdown` files
 
-After installation, set as default handler:
+If automatic file association fails, set manually:
 1. Right-click any `.md` file in Finder
 2. Select "Get Info"
 3. Under "Open with:", choose "MarkdownToPDF"
