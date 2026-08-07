@@ -145,17 +145,18 @@ if ! mkdir -p "$HOME/Applications"; then
     exit 1
 fi
 
-# Check if app is currently running (files in bundle are open)
+# Check if the app executable is currently running
 if [[ -d "$APP_DIR" ]]; then
-    if lsof_result=$(lsof +D "$APP_DIR" 2>&1); then
-        echo "ERROR: MarkdownToPDF is currently running."
-        echo "Please close it and re-run this installer."
-        exit 1
-    elif [[ -n "$lsof_result" ]]; then
-        echo "ERROR: Could not determine whether MarkdownToPDF is running."
-        echo "$lsof_result"
-        exit 1
-    fi
+    app_executable="$APP_DIR/Contents/MacOS/applet"
+    while IFS= read -r process_command; do
+        case "$process_command" in
+            "$app_executable"|"$app_executable "*)
+                echo "ERROR: MarkdownToPDF is currently running."
+                echo "Please close it and re-run this installer."
+                exit 1
+                ;;
+        esac
+    done < <(ps -axo command=)
 fi
 
 # Create AppleScript droplet
@@ -182,10 +183,14 @@ trap 'exit 1' HUP INT TERM
 cat > "$TEMP_DIR/md2pdf.applescript" << 'APPLESCRIPT'
 on open theFiles
     set shellScript to (POSIX path of (path to me)) & "Contents/Resources/convert.sh"
+    set shellCommand to quoted form of shellScript
     repeat with theFile in theFiles
         set filePath to POSIX path of theFile
-        do shell script quoted form of shellScript & " " & quoted form of filePath
+        set shellCommand to shellCommand & " " & quoted form of filePath
     end repeat
+    with timeout of 3600 seconds
+        do shell script shellCommand
+    end timeout
 end open
 
 on run
@@ -211,8 +216,28 @@ filter_path="$(dirname "$0")/safe-resources.lua"
 err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
 trap 'rm -f "$err_log"' EXIT
 
+generated_outputs=()
+
+output_already_used() {
+    local candidate="$1"
+    local generated_output
+    for generated_output in "${generated_outputs[@]}"; do
+        [[ "$generated_output" == "$candidate" ]] && return 0
+    done
+    return 1
+}
+
 for f in "$@"; do
     out="${f%.*}.pdf"
+    if output_already_used "$out"; then
+        out="${f}.pdf"
+        suffix=2
+        while output_already_used "$out"; do
+            out="${f}.${suffix}.pdf"
+            suffix=$((suffix + 1))
+        done
+    fi
+    generated_outputs+=("$out")
     resource_path=$(dirname "$f")
     if pandoc "$f" -o "$out" --pdf-engine=weasyprint --pdf-engine-opt=--allowed-protocols=file,data --css="$css_path" --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
         open -a Preview "$out"
@@ -240,6 +265,12 @@ function Image(image)
 
     if has_scheme or is_absolute or has_parent or has_encoded_path then
         error("Blocked unsafe image path: " .. path)
+    end
+end
+
+function Meta(meta)
+    if meta.css ~= nil then
+        error("Document CSS metadata is not allowed")
     end
 end
 LUAEOF
@@ -345,9 +376,17 @@ fi
 # Set as default handler for markdown files
 if command -v duti &> /dev/null; then
     echo "Setting MarkdownToPDF as default for .md files..."
-    if ! duti -s com.local.markdowntopdf .md all ||
-       ! duti -s com.local.markdowntopdf .markdown all ||
-       ! duti -s com.local.markdowntopdf .mdown all; then
+    association_failed=false
+    if ! duti -s com.local.markdowntopdf .md all; then
+        association_failed=true
+    fi
+    if ! duti -s com.local.markdowntopdf .markdown all; then
+        association_failed=true
+    fi
+    if ! duti -s com.local.markdowntopdf .mdown all; then
+        association_failed=true
+    fi
+    if [[ "$association_failed" == true ]]; then
         echo "WARNING: Could not set all Markdown file associations."
         echo "Use the manual steps below to finish configuration."
     fi
