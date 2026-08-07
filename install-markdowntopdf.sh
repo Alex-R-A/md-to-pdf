@@ -11,6 +11,194 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
+APP_PARENT="$HOME/Applications"
+APP_DIR="$APP_PARENT/MarkdownToPDF.app"
+INSTALL_LOCK_FILE="$APP_PARENT/.MarkdownToPDF.install.lock"
+STAGE_MARKER_NAME=".MarkdownToPDF-owned-stage"
+STAGE_MARKER_VALUE="MarkdownToPDF installer stage v1"
+
+if ! mkdir -p "$APP_PARENT"; then
+    echo "ERROR: Could not create ~/Applications directory."
+    exit 1
+fi
+
+# Hold one kernel-managed installer lock for recovery, build, and replacement.
+if [[ -L "$INSTALL_LOCK_FILE" ]] || [[ -e "$INSTALL_LOCK_FILE" && ! -f "$INSTALL_LOCK_FILE" ]]; then
+    echo "ERROR: Installer lock path is not a regular file: $INSTALL_LOCK_FILE"
+    exit 1
+fi
+exec 9>>"$INSTALL_LOCK_FILE" || {
+    echo "ERROR: Could not open installer lock."
+    exit 1
+}
+if ! /usr/bin/lockf -s -t 0 9; then
+    echo "ERROR: Another MarkdownToPDF installer is running."
+    exit 1
+fi
+
+path_exists() {
+    [[ -e "$1" || -L "$1" ]]
+}
+
+app_bundle_executable() {
+    local candidate="$1"
+    local executable_name
+    executable_name=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$candidate/Contents/Info.plist" 2>/dev/null) || return 1
+    case "$executable_name" in
+        ""|.|..|*/*) return 1 ;;
+    esac
+    printf '%s\n' "$candidate/Contents/MacOS/$executable_name"
+}
+
+app_bundle_is_valid() {
+    local candidate="$1"
+    local executable
+    executable=$(app_bundle_executable "$candidate") || return 1
+    [[ -d "$candidate" ]] &&
+        [[ ! -L "$candidate" ]] &&
+        [[ -f "$candidate/Contents/Info.plist" ]] &&
+        [[ -x "$executable" ]] &&
+        [[ -f "$candidate/Contents/Resources/convert.sh" ]] &&
+        [[ -f "$candidate/Contents/Resources/md2pdf.css" ]] &&
+        [[ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$candidate/Contents/Info.plist" 2>/dev/null)" == "com.local.markdowntopdf" ]] &&
+        /usr/bin/codesign --verify --deep --strict "$candidate" &> /dev/null
+}
+
+new_app_bundle_is_valid() {
+    app_bundle_is_valid "$1" &&
+        [[ -f "$1/Contents/Resources/safe-resources.lua" ]]
+}
+
+stage_entries_are_known() {
+    local stage_dir="$1"
+    local staged_app="$2"
+    local previous_app="$3"
+    local marker="$stage_dir/$STAGE_MARKER_NAME"
+    local entry
+    local entries=()
+
+    shopt -s dotglob nullglob
+    entries=("$stage_dir"/*)
+    shopt -u dotglob nullglob
+    for entry in "${entries[@]}"; do
+        [[ "$entry" == "$staged_app" || "$entry" == "$previous_app" || "$entry" == "$marker" ]] || return 1
+    done
+}
+
+remove_stage_bundle() {
+    local bundle="$1"
+    path_exists "$bundle" || return 0
+    if ! rm -rf "$bundle"; then
+        echo "ERROR: Could not remove interrupted installation bundle: $bundle"
+        return 1
+    fi
+}
+
+close_stage_directory() {
+    local stage_dir="$1"
+    local marker="$stage_dir/$STAGE_MARKER_NAME"
+    if path_exists "$marker" && ! rm "$marker"; then
+        echo "ERROR: Could not remove installation stage marker: $marker"
+        return 1
+    fi
+    if ! rmdir "$stage_dir"; then
+        echo "ERROR: Could not remove empty installation stage: $stage_dir"
+        return 1
+    fi
+}
+
+restore_previous_app() {
+    local previous_app="$1"
+    if [[ ! -d "$previous_app" || -L "$previous_app" ]]; then
+        echo "ERROR: Previous app backup is not a bundle directory: $previous_app"
+        return 1
+    fi
+    if ! mv "$previous_app" "$APP_DIR"; then
+        echo "ERROR: Could not restore previous app bundle from: $previous_app"
+        return 1
+    fi
+}
+
+recover_install_stage() {
+    local stage_dir="$1"
+    local staged_app="$stage_dir/MarkdownToPDF.app"
+    local previous_app="$stage_dir/Previous-MarkdownToPDF.app"
+    local marker="$stage_dir/$STAGE_MARKER_NAME"
+    local app_present=false
+    local staged_present=false
+    local previous_present=false
+
+    if ! path_exists "$marker"; then
+        if rmdir "$stage_dir" 2>/dev/null; then
+            echo "Removed empty interrupted installation stage: $stage_dir"
+            return
+        fi
+        echo "ERROR: Unowned installation stage was preserved for manual inspection: $stage_dir"
+        return 1
+    fi
+    if [[ ! -f "$marker" || -L "$marker" ]] || [[ "$(<"$marker")" != "$STAGE_MARKER_VALUE" ]]; then
+        echo "ERROR: Invalid installation stage marker; the stage was preserved: $stage_dir"
+        return 1
+    fi
+    if ! stage_entries_are_known "$stage_dir" "$staged_app" "$previous_app"; then
+        echo "ERROR: Installation stage contains unexpected files: $stage_dir"
+        return 1
+    fi
+
+    path_exists "$APP_DIR" && app_present=true
+    path_exists "$staged_app" && staged_present=true
+    path_exists "$previous_app" && previous_present=true
+    echo "Recovering interrupted MarkdownToPDF installation from: $stage_dir"
+
+    if [[ "$app_present" == true && "$staged_present" == true && "$previous_present" == true ]]; then
+        echo "ERROR: Installation recovery state is ambiguous; all bundles were preserved."
+        return 1
+    fi
+
+    if [[ "$app_present" == false && "$previous_present" == true ]]; then
+        restore_previous_app "$previous_app" || return 1
+        app_present=true
+    elif [[ "$app_present" == true && "$previous_present" == true ]]; then
+        if new_app_bundle_is_valid "$APP_DIR"; then
+            remove_stage_bundle "$previous_app" || return 1
+        else
+            if [[ ! -d "$previous_app" || -L "$previous_app" ]]; then
+                echo "ERROR: Previous app backup is not restorable; both paths were preserved."
+                return 1
+            fi
+            remove_stage_bundle "$APP_DIR" || return 1
+            restore_previous_app "$previous_app" || return 1
+        fi
+    fi
+
+    if [[ "$staged_present" == true ]]; then
+        remove_stage_bundle "$staged_app" || return 1
+    fi
+    close_stage_directory "$stage_dir"
+}
+
+# Recover the single random stage left by an interrupted installer.
+interrupted_stages=()
+shopt -s nullglob
+stage_candidates=("$APP_PARENT"/.MarkdownToPDF.install.??????)
+shopt -u nullglob
+for stage_candidate in "${stage_candidates[@]}"; do
+    if [[ ! -d "$stage_candidate" || -L "$stage_candidate" ]]; then
+        echo "ERROR: Unexpected installation stage path: $stage_candidate"
+        exit 1
+    fi
+    interrupted_stages+=("$stage_candidate")
+done
+
+if (( ${#interrupted_stages[@]} > 1 )); then
+    echo "ERROR: Multiple interrupted installation stages require manual inspection:"
+    printf '  %s\n' "${interrupted_stages[@]}"
+    exit 1
+fi
+if (( ${#interrupted_stages[@]} == 1 )); then
+    recover_install_stage "${interrupted_stages[0]}" || exit 1
+fi
+
 # Add an existing standard Homebrew installation to PATH
 if ! command -v brew &> /dev/null; then
     if [[ -x /opt/homebrew/bin/brew ]]; then
@@ -140,24 +328,37 @@ if ! command -v weasyprint &> /dev/null; then
     exit 1
 fi
 
-if [[ "$(weasyprint --help 2>&1)" != *"--allowed-protocols"* ]]; then
+PANDOC_BIN=$(command -v pandoc)
+WEASYPRINT_BIN=$(command -v weasyprint)
+if [[ "$PANDOC_BIN" != /* || ! -x "$PANDOC_BIN" ]]; then
+    echo "ERROR: pandoc must resolve to an absolute executable path."
+    exit 1
+fi
+if [[ "$WEASYPRINT_BIN" != /* || ! -x "$WEASYPRINT_BIN" ]]; then
+    echo "ERROR: weasyprint must resolve to an absolute executable path."
+    exit 1
+fi
+if [[ "$("$PANDOC_BIN" --help 2>&1)" != *"--embed-resources"* ]]; then
+    echo "ERROR: Installed pandoc does not support embedded resources."
+    echo "Upgrade it with: brew upgrade pandoc"
+    exit 1
+fi
+
+if [[ "$("$WEASYPRINT_BIN" --help 2>&1)" != *"--allowed-protocols"* ]]; then
     echo "ERROR: Installed weasyprint does not support restricted resource protocols."
     echo "Upgrade it with: brew upgrade weasyprint"
     exit 1
 fi
 
 # Create app bundle
-APP_DIR="$HOME/Applications/MarkdownToPDF.app"
 echo "Creating $APP_DIR..."
-
-if ! mkdir -p "$HOME/Applications"; then
-    echo "ERROR: Could not create ~/Applications directory."
-    exit 1
-fi
 
 # Check if the app executable is currently running
 if [[ -d "$APP_DIR" ]]; then
-    app_executable="$APP_DIR/Contents/MacOS/applet"
+    if ! app_executable=$(app_bundle_executable "$APP_DIR"); then
+        echo "ERROR: Could not determine the installed app executable."
+        exit 1
+    fi
     if ! process_list=$(ps -axww -o command=); then
         echo "ERROR: Could not inspect running processes."
         exit 1
@@ -179,19 +380,41 @@ if ! TEMP_DIR=$(mktemp -d); then
     exit 1
 fi
 INSTALL_STAGE_DIR=""
+STAGED_APP=""
 BACKUP_APP=""
+PUBLISHED_NEW=false
 INSTALL_COMPLETE=false
 
 cleanup_install() {
-    if [[ -n "$BACKUP_APP" ]] && [[ -d "$BACKUP_APP" ]] && [[ "$INSTALL_COMPLETE" != true ]]; then
-        rm -rf "$APP_DIR"
-        if ! mv "$BACKUP_APP" "$APP_DIR"; then
-            echo "ERROR: Failed to restore previous app bundle from: $BACKUP_APP" >&2
-            rm -rf "$TEMP_DIR"
-            return
+    if [[ -n "$INSTALL_STAGE_DIR" && "$INSTALL_COMPLETE" != true ]]; then
+        rollback_ready=true
+        if path_exists "$BACKUP_APP"; then
+            if [[ ! -d "$BACKUP_APP" || -L "$BACKUP_APP" ]]; then
+                echo "ERROR: Previous app backup is not restorable; installation paths were preserved." >&2
+                rollback_ready=false
+            elif path_exists "$APP_DIR" && ! rm -rf "$APP_DIR"; then
+                echo "ERROR: Failed to remove incomplete app bundle: $APP_DIR" >&2
+                rollback_ready=false
+            fi
+            if [[ "$rollback_ready" == true ]] && ! mv "$BACKUP_APP" "$APP_DIR"; then
+                echo "ERROR: Failed to restore previous app bundle from: $BACKUP_APP" >&2
+                rollback_ready=false
+            fi
+        elif [[ "$PUBLISHED_NEW" == true ]] && path_exists "$APP_DIR"; then
+            if ! rm -rf "$APP_DIR"; then
+                echo "ERROR: Failed to remove incomplete app bundle: $APP_DIR" >&2
+                rollback_ready=false
+            fi
+        fi
+        if [[ "$rollback_ready" == true ]]; then
+            if ! remove_stage_bundle "$STAGED_APP"; then
+                rollback_ready=false
+            fi
+        fi
+        if [[ "$rollback_ready" == true ]] && path_exists "$INSTALL_STAGE_DIR" && ! close_stage_directory "$INSTALL_STAGE_DIR"; then
+            echo "ERROR: Failed to close installation stage: $INSTALL_STAGE_DIR" >&2
         fi
     fi
-    [[ -n "$INSTALL_STAGE_DIR" ]] && rm -rf "$INSTALL_STAGE_DIR"
     rm -rf "$TEMP_DIR"
 }
 trap cleanup_install EXIT
@@ -231,9 +454,13 @@ if ! mkdir -p "$TEMP_APP/Contents/Resources"; then
     echo "ERROR: Failed to create app resource directory."
     exit 1
 fi
-cat > "$TEMP_APP/Contents/Resources/convert.sh" << 'SCRIPT'
+if ! {
+cat << 'SCRIPT_HEADER'
 #!/bin/bash
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+SCRIPT_HEADER
+printf 'pandoc_bin=%q\n' "$PANDOC_BIN"
+printf 'weasyprint_bin=%q\n' "$WEASYPRINT_BIN"
+cat << 'SCRIPT'
 
 css_path="$(dirname "$0")/md2pdf.css"
 custom_css_path="$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
@@ -255,6 +482,7 @@ output_already_used() {
     local generated_output
     for generated_output in "${generated_outputs[@]}"; do
         [[ "$generated_output" == "$candidate" ]] && return 0
+        [[ -e "$generated_output" && -e "$candidate" && "$generated_output" -ef "$candidate" ]] && return 0
     done
     return 1
 }
@@ -281,7 +509,7 @@ for f in "$@"; do
     resource_path=$(dirname "$f")
     if ! temp_output_dir=$(mktemp -d "${out}.tmp.XXXXXX"); then
         errmsg="Could not create temporary PDF beside the output file."
-    elif pandoc "$f" -o "$temp_output_dir/output.pdf" --pdf-engine=weasyprint --pdf-engine-opt=--allowed-protocols=file,data --css="$css_path" --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
+    elif "$pandoc_bin" "$f" -o "$temp_output_dir/output.pdf" --pdf-engine="$weasyprint_bin" --pdf-engine-opt=--allowed-protocols=data --pdf-engine-opt="--stylesheet=$css_path" --embed-resources --standalone --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
         if grep -q '^[[:space:]]*ERROR:' "$err_log"; then
             errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
         elif mv -f "$temp_output_dir/output.pdf" "$out"; then
@@ -303,7 +531,7 @@ for f in "$@"; do
     show_dialog "PDF conversion failed: $errmsg"
 done
 SCRIPT
-if [[ $? -ne 0 ]]; then
+} > "$TEMP_APP/Contents/Resources/convert.sh"; then
     echo "ERROR: Failed to write conversion script."
     exit 1
 fi
@@ -325,6 +553,12 @@ function Image(image)
     if has_scheme or is_absolute or has_parent or has_encoded_path then
         error("Blocked unsafe image path: " .. path)
     end
+
+    local ok, mime_type, contents = pcall(pandoc.mediabag.fetch, path)
+    if not ok or mime_type == nil or contents == nil then
+        error("Could not read image resource: " .. path)
+    end
+    pandoc.mediabag.insert(path, mime_type, contents)
 end
 
 function Meta(meta)
@@ -399,32 +633,51 @@ if ! codesign --force --deep --sign - "$TEMP_APP"; then
     exit 1
 fi
 
-# Stage the new app on the destination filesystem before replacing the old app
-INSTALL_STAGE_DIR=$(mktemp -d "$HOME/Applications/.MarkdownToPDF.install.XXXXXX") || {
-    echo "ERROR: Could not create installation staging directory."
+# Stage the new app in a recoverable directory on the destination filesystem.
+INSTALL_STAGE_DIR=$(mktemp -d "$APP_PARENT/.MarkdownToPDF.install.XXXXXX") || {
+    echo "ERROR: Could not create installation stage."
     exit 1
 }
 STAGED_APP="$INSTALL_STAGE_DIR/MarkdownToPDF.app"
+BACKUP_APP="$INSTALL_STAGE_DIR/Previous-MarkdownToPDF.app"
+if ! printf '%s\n' "$STAGE_MARKER_VALUE" > "$INSTALL_STAGE_DIR/$STAGE_MARKER_NAME"; then
+    echo "ERROR: Could not write installation stage marker."
+    exit 1
+fi
 if ! mv "$TEMP_APP" "$STAGED_APP"; then
     echo "ERROR: Failed to stage app bundle."
-    rm -rf "$INSTALL_STAGE_DIR"
+    exit 1
+fi
+if ! new_app_bundle_is_valid "$STAGED_APP"; then
+    echo "ERROR: Staged app bundle failed validation."
     exit 1
 fi
 
-BACKUP_APP="$INSTALL_STAGE_DIR/Previous-MarkdownToPDF.app"
-if [[ -d "$APP_DIR" ]] && ! mv "$APP_DIR" "$BACKUP_APP"; then
-    echo "ERROR: Failed to preserve existing app bundle."
-    rm -rf "$INSTALL_STAGE_DIR"
-    exit 1
+if path_exists "$APP_DIR"; then
+    if [[ ! -d "$APP_DIR" || -L "$APP_DIR" ]]; then
+        echo "ERROR: Existing app path is not an app bundle directory: $APP_DIR"
+        exit 1
+    fi
+    if ! mv "$APP_DIR" "$BACKUP_APP"; then
+        echo "ERROR: Failed to preserve existing app bundle."
+        exit 1
+    fi
 fi
 
 if ! mv "$STAGED_APP" "$APP_DIR"; then
     echo "ERROR: Failed to install app bundle."
     exit 1
 fi
+PUBLISHED_NEW=true
+if ! new_app_bundle_is_valid "$APP_DIR"; then
+    echo "ERROR: Installed app bundle failed validation."
+    exit 1
+fi
 INSTALL_COMPLETE=true
-if ! rm -rf "$INSTALL_STAGE_DIR"; then
-    echo "WARNING: Could not remove the previous app backup at: $INSTALL_STAGE_DIR"
+if ! remove_stage_bundle "$BACKUP_APP"; then
+    echo "WARNING: Previous app backup was retained at: $BACKUP_APP"
+elif ! close_stage_directory "$INSTALL_STAGE_DIR"; then
+    echo "WARNING: Could not remove installation stage: $INSTALL_STAGE_DIR"
 else
     INSTALL_STAGE_DIR=""
 fi

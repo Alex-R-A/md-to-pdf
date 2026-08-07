@@ -34,6 +34,7 @@ Double-click any `.md`, `.markdown`, or `.mdown` file. The PDF is created in the
 Remove the app manually. Remove customization and Homebrew packages only if they are no longer needed elsewhere:
 ```bash
 rm -rf "$HOME/Applications/MarkdownToPDF.app"
+rm -f "$HOME/Applications/.MarkdownToPDF.install.lock"
 rm -rf "$HOME/Library/Application Support/MarkdownToPDF"  # optional
 brew uninstall weasyprint pandoc duti  # optional
 ```
@@ -57,4 +58,4 @@ cp -n "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
   "$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
 ```
 
-The external stylesheet overrides the bundled default and survives app reinstalls without invalidating the app signature.
+The external stylesheet overrides the bundled default and survives app reinstalls without invalidating the app signature. CSS `url(...)` resources are blocked; use declarations that do not load files or network resources.
