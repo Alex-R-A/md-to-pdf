@@ -179,17 +179,23 @@ mkdir -p "$TEMP_APP/Contents/Resources"
 cat > "$TEMP_APP/Contents/Resources/convert.sh" << 'SCRIPT'
 #!/bin/bash
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-cd "${TMPDIR:-/tmp}"
 
 css_path="$(dirname "$0")/md2pdf.css"
+err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
+trap 'rm -f "$err_log"' EXIT
 
 for f in "$@"; do
     out="${f%.*}.pdf"
-    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --css="$css_path" -f markdown+gfm_auto_identifiers 2>/tmp/md2pdf_err.log; then
+    resource_path=$(dirname "$f")
+    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --css="$css_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers 2>"$err_log"; then
         open -a Preview "$out"
     else
-        errmsg=$(head -c 500 /tmp/md2pdf_err.log | tr -d '\000-\011\013-\037')
-        osascript -e "display dialog \"PDF conversion failed: $errmsg\" buttons {\"OK\"} with icon stop"
+        errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
+        osascript - "$errmsg" << 'ERROR_DIALOG'
+on run argv
+    display dialog ("PDF conversion failed: " & item 1 of argv) buttons {"OK"} with icon stop
+end run
+ERROR_DIALOG
     fi
 done
 SCRIPT
@@ -235,14 +241,43 @@ if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Res
 fi
 
 # Sign the app
-codesign --force --deep --sign - "$TEMP_APP"
-
-# Atomic swap: remove old app and move new one into place
-rm -rf "$APP_DIR"
-if ! mv "$TEMP_APP" "$APP_DIR"; then
-    echo "ERROR: Failed to install app bundle."
+if ! codesign --force --deep --sign - "$TEMP_APP"; then
+    echo "ERROR: Failed to sign app bundle."
     exit 1
 fi
+
+# Stage the new app on the destination filesystem before replacing the old app
+INSTALL_STAGE_DIR=$(mktemp -d "$HOME/Applications/.MarkdownToPDF.install.XXXXXX") || {
+    echo "ERROR: Could not create installation staging directory."
+    exit 1
+}
+STAGED_APP="$INSTALL_STAGE_DIR/MarkdownToPDF.app"
+if ! mv "$TEMP_APP" "$STAGED_APP"; then
+    echo "ERROR: Failed to stage app bundle."
+    rm -rf "$INSTALL_STAGE_DIR"
+    exit 1
+fi
+
+BACKUP_APP="$INSTALL_STAGE_DIR/Previous-MarkdownToPDF.app"
+if [[ -d "$APP_DIR" ]] && ! mv "$APP_DIR" "$BACKUP_APP"; then
+    echo "ERROR: Failed to preserve existing app bundle."
+    rm -rf "$INSTALL_STAGE_DIR"
+    exit 1
+fi
+
+if ! mv "$STAGED_APP" "$APP_DIR"; then
+    echo "ERROR: Failed to install app bundle."
+    if [[ -d "$BACKUP_APP" ]]; then
+        rm -rf "$APP_DIR"
+        if ! mv "$BACKUP_APP" "$APP_DIR"; then
+            echo "ERROR: Failed to restore previous app bundle from: $BACKUP_APP"
+            exit 1
+        fi
+    fi
+    rm -rf "$INSTALL_STAGE_DIR"
+    exit 1
+fi
+rm -rf "$INSTALL_STAGE_DIR"
 
 # Register with Launch Services
 if ! /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"; then
