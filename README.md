@@ -48,4 +48,12 @@ The following behaviors are intentional:
 
 ## Customization
 
-Edit the CSS at `~/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css` to change styling.
+Copy the default stylesheet to Application Support, then edit that copy:
+
+```bash
+mkdir -p "$HOME/Library/Application Support/MarkdownToPDF"
+cp "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
+  "$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
+```
+
+The external stylesheet overrides the bundled default and survives app reinstalls without invalidating the app signature.

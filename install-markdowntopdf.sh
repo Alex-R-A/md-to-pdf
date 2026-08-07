@@ -148,6 +148,10 @@ fi
 # Check if the app executable is currently running
 if [[ -d "$APP_DIR" ]]; then
     app_executable="$APP_DIR/Contents/MacOS/applet"
+    if ! process_list=$(ps -axww -o command=); then
+        echo "ERROR: Could not inspect running processes."
+        exit 1
+    fi
     while IFS= read -r process_command; do
         case "$process_command" in
             "$app_executable"|"$app_executable "*)
@@ -156,11 +160,14 @@ if [[ -d "$APP_DIR" ]]; then
                 exit 1
                 ;;
         esac
-    done < <(ps -axo command=)
+    done <<< "$process_list"
 fi
 
 # Create AppleScript droplet
-TEMP_DIR=$(mktemp -d)
+if ! TEMP_DIR=$(mktemp -d); then
+    echo "ERROR: Could not create temporary build directory."
+    exit 1
+fi
 INSTALL_STAGE_DIR=""
 BACKUP_APP=""
 INSTALL_COMPLETE=false
@@ -197,6 +204,10 @@ on run
     display dialog "Drop .md files onto this app to convert to PDF." buttons {"OK"} default button "OK"
 end run
 APPLESCRIPT
+if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to write AppleScript source."
+    exit 1
+fi
 
 if ! osacompile -o "$TEMP_DIR/MarkdownToPDF.app" "$TEMP_DIR/md2pdf.applescript"; then
     echo "ERROR: Failed to compile AppleScript app."
@@ -206,15 +217,26 @@ fi
 TEMP_APP="$TEMP_DIR/MarkdownToPDF.app"
 
 # Create the conversion script
-mkdir -p "$TEMP_APP/Contents/Resources"
+if ! mkdir -p "$TEMP_APP/Contents/Resources"; then
+    echo "ERROR: Failed to create app resource directory."
+    exit 1
+fi
 cat > "$TEMP_APP/Contents/Resources/convert.sh" << 'SCRIPT'
 #!/bin/bash
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 css_path="$(dirname "$0")/md2pdf.css"
+custom_css_path="$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
+[[ -f "$custom_css_path" ]] && css_path="$custom_css_path"
 filter_path="$(dirname "$0")/safe-resources.lua"
 err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
-trap 'rm -f "$err_log"' EXIT
+temp_output_dir=""
+
+cleanup_conversion() {
+    rm -f "$err_log"
+    [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
+}
+trap cleanup_conversion EXIT
 
 generated_outputs=()
 
@@ -239,19 +261,40 @@ for f in "$@"; do
     fi
     generated_outputs+=("$out")
     resource_path=$(dirname "$f")
-    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --pdf-engine-opt=--allowed-protocols=file,data --css="$css_path" --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
-        open -a Preview "$out"
+    if ! temp_output_dir=$(mktemp -d "${out}.tmp.XXXXXX"); then
+        errmsg="Could not create temporary PDF beside the output file."
+    elif pandoc "$f" -o "$temp_output_dir/output.pdf" --pdf-engine=weasyprint --pdf-engine-opt=--allowed-protocols=file,data --css="$css_path" --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
+        if grep -q '^[[:space:]]*ERROR:' "$err_log"; then
+            errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
+        elif mv -f "$temp_output_dir/output.pdf" "$out"; then
+            rm -rf "$temp_output_dir"
+            temp_output_dir=""
+            open -a Preview "$out"
+            continue
+        else
+            errmsg="Could not replace the output PDF."
+        fi
     else
         errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
-        osascript - "$errmsg" << 'ERROR_DIALOG'
+        [[ -z "$errmsg" ]] && errmsg="Pandoc exited without an error message."
+    fi
+    [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
+    temp_output_dir=""
+    osascript - "$errmsg" << 'ERROR_DIALOG'
 on run argv
     display dialog ("PDF conversion failed: " & item 1 of argv) buttons {"OK"} with icon stop
 end run
 ERROR_DIALOG
-    fi
 done
 SCRIPT
-chmod +x "$TEMP_APP/Contents/Resources/convert.sh"
+if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to write conversion script."
+    exit 1
+fi
+if ! chmod +x "$TEMP_APP/Contents/Resources/convert.sh"; then
+    echo "ERROR: Failed to make conversion script executable."
+    exit 1
+fi
 
 # Reject image targets that can escape the Markdown file's directory or fetch URLs
 cat > "$TEMP_APP/Contents/Resources/safe-resources.lua" << 'LUAEOF'
@@ -274,6 +317,10 @@ function Meta(meta)
     end
 end
 LUAEOF
+if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to write resource filter."
+    exit 1
+fi
 
 # Create CSS file
 cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
@@ -294,6 +341,10 @@ ul, ol { margin: 0.5em 0; padding-left: 1.5em; }
 hr { border: none; border-top: 1px solid #ddd; margin: 1.5em 0; }
 img { max-width: 100%; height: auto; }
 CSSEOF
+if [[ $? -ne 0 ]]; then
+    echo "ERROR: Failed to write default stylesheet."
+    exit 1
+fi
 
 # Add document types to Info.plist
 if ! /usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes" "$TEMP_APP/Contents/Info.plist" &> /dev/null; then
