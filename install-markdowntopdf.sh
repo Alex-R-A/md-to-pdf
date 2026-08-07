@@ -130,6 +130,12 @@ if ! command -v weasyprint &> /dev/null; then
     exit 1
 fi
 
+if [[ "$(weasyprint --help 2>&1)" != *"--allowed-protocols"* ]]; then
+    echo "ERROR: Installed weasyprint does not support restricted resource protocols."
+    echo "Upgrade it with: brew upgrade weasyprint"
+    exit 1
+fi
+
 # Create app bundle
 APP_DIR="$HOME/Applications/MarkdownToPDF.app"
 echo "Creating $APP_DIR..."
@@ -141,17 +147,37 @@ fi
 
 # Check if app is currently running (files in bundle are open)
 if [[ -d "$APP_DIR" ]]; then
-    lsof_result=$(lsof +D "$APP_DIR" 2>&1) && {
+    if lsof_result=$(lsof +D "$APP_DIR" 2>&1); then
         echo "ERROR: MarkdownToPDF is currently running."
         echo "Please close it and re-run this installer."
         exit 1
-    }
-    # lsof failed (no files open) - safe to proceed
+    elif [[ -n "$lsof_result" ]]; then
+        echo "ERROR: Could not determine whether MarkdownToPDF is running."
+        echo "$lsof_result"
+        exit 1
+    fi
 fi
 
 # Create AppleScript droplet
 TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT
+INSTALL_STAGE_DIR=""
+BACKUP_APP=""
+INSTALL_COMPLETE=false
+
+cleanup_install() {
+    if [[ -n "$BACKUP_APP" ]] && [[ -d "$BACKUP_APP" ]] && [[ "$INSTALL_COMPLETE" != true ]]; then
+        rm -rf "$APP_DIR"
+        if ! mv "$BACKUP_APP" "$APP_DIR"; then
+            echo "ERROR: Failed to restore previous app bundle from: $BACKUP_APP" >&2
+            rm -rf "$TEMP_DIR"
+            return
+        fi
+    fi
+    [[ -n "$INSTALL_STAGE_DIR" ]] && rm -rf "$INSTALL_STAGE_DIR"
+    rm -rf "$TEMP_DIR"
+}
+trap cleanup_install EXIT
+trap 'exit 1' HUP INT TERM
 
 cat > "$TEMP_DIR/md2pdf.applescript" << 'APPLESCRIPT'
 on open theFiles
@@ -181,13 +207,14 @@ cat > "$TEMP_APP/Contents/Resources/convert.sh" << 'SCRIPT'
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 css_path="$(dirname "$0")/md2pdf.css"
+filter_path="$(dirname "$0")/safe-resources.lua"
 err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
 trap 'rm -f "$err_log"' EXIT
 
 for f in "$@"; do
     out="${f%.*}.pdf"
     resource_path=$(dirname "$f")
-    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --css="$css_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers 2>"$err_log"; then
+    if pandoc "$f" -o "$out" --pdf-engine=weasyprint --pdf-engine-opt=--allowed-protocols=file,data --css="$css_path" --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
         open -a Preview "$out"
     else
         errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
@@ -200,6 +227,22 @@ ERROR_DIALOG
 done
 SCRIPT
 chmod +x "$TEMP_APP/Contents/Resources/convert.sh"
+
+# Reject image targets that can escape the Markdown file's directory or fetch URLs
+cat > "$TEMP_APP/Contents/Resources/safe-resources.lua" << 'LUAEOF'
+function Image(image)
+    local path = image.src
+    local lower_path = path:lower()
+    local has_scheme = lower_path:match("^%a[%w+.-]*:")
+    local is_absolute = path:sub(1, 1) == "/" or path:sub(1, 2) == "//"
+    local has_parent = path == ".." or path:match("^%.%./") or path:match("/%.%./") or path:match("/%.%.$")
+    local has_encoded_path = lower_path:match("%%2e") or lower_path:match("%%2f") or lower_path:match("%%5c")
+
+    if has_scheme or is_absolute or has_parent or has_encoded_path then
+        error("Blocked unsafe image path: " .. path)
+    end
+end
+LUAEOF
 
 # Create CSS file
 cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
@@ -222,20 +265,32 @@ img { max-width: 100%; height: auto; }
 CSSEOF
 
 # Add document types to Info.plist
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$TEMP_APP/Contents/Info.plist" 2>/dev/null
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string md" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:1 string markdown" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:2 string mdown" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Markdown" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Default" "$TEMP_APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist" 2>/dev/null || \
-    /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist"
+if ! /usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes" "$TEMP_APP/Contents/Info.plist" &> /dev/null; then
+    if ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$TEMP_APP/Contents/Info.plist"; then
+        echo "ERROR: Failed to create document type metadata."
+        exit 1
+    fi
+fi
+
+if ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions array" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:0 string md" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:1 string markdown" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeExtensions:2 string mdown" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Markdown" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeRole string Viewer" "$TEMP_APP/Contents/Info.plist" ||
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Default" "$TEMP_APP/Contents/Info.plist"; then
+    echo "ERROR: Failed to configure document type metadata."
+    exit 1
+fi
+if ! /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist" 2>/dev/null &&
+   ! /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.local.markdowntopdf" "$TEMP_APP/Contents/Info.plist"; then
+    echo "ERROR: Failed to configure app bundle identifier."
+    exit 1
+fi
 
 # Verify temp app was created correctly
-if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/convert.sh" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]]; then
+if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/convert.sh" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/safe-resources.lua" ]]; then
     echo "ERROR: Failed to create app bundle files."
     exit 1
 fi
@@ -267,17 +322,11 @@ fi
 
 if ! mv "$STAGED_APP" "$APP_DIR"; then
     echo "ERROR: Failed to install app bundle."
-    if [[ -d "$BACKUP_APP" ]]; then
-        rm -rf "$APP_DIR"
-        if ! mv "$BACKUP_APP" "$APP_DIR"; then
-            echo "ERROR: Failed to restore previous app bundle from: $BACKUP_APP"
-            exit 1
-        fi
-    fi
-    rm -rf "$INSTALL_STAGE_DIR"
     exit 1
 fi
+INSTALL_COMPLETE=true
 rm -rf "$INSTALL_STAGE_DIR"
+INSTALL_STAGE_DIR=""
 
 # Register with Launch Services
 if ! /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"; then
@@ -296,9 +345,12 @@ fi
 # Set as default handler for markdown files
 if command -v duti &> /dev/null; then
     echo "Setting MarkdownToPDF as default for .md files..."
-    duti -s com.local.markdowntopdf .md all
-    duti -s com.local.markdowntopdf .markdown all
-    duti -s com.local.markdowntopdf .mdown all
+    if ! duti -s com.local.markdowntopdf .md all ||
+       ! duti -s com.local.markdowntopdf .markdown all ||
+       ! duti -s com.local.markdowntopdf .mdown all; then
+        echo "WARNING: Could not set all Markdown file associations."
+        echo "Use the manual steps below to finish configuration."
+    fi
 fi
 
 echo ""
