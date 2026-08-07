@@ -5,7 +5,7 @@ A macOS installer that creates a native app for converting Markdown files to PDF
 ## Requirements
 
 - macOS (Apple Silicon or Intel)
-- Xcode Command Line Tools
+- Xcode Command Line Tools when Homebrew, pandoc, or weasyprint must be installed
 
 ## Installation
 
@@ -31,10 +31,11 @@ Double-click any `.md`, `.markdown`, or `.mdown` file. The PDF is created in the
 
 ## Uninstall
 
-Remove the app and its dependencies manually:
+Remove the app manually. Remove customization and Homebrew packages only if they are no longer needed elsewhere:
 ```bash
-rm -rf ~/Applications/MarkdownToPDF.app
-brew uninstall weasyprint pandoc  # optional
+rm -rf "$HOME/Applications/MarkdownToPDF.app"
+rm -rf "$HOME/Library/Application Support/MarkdownToPDF"  # optional
+brew uninstall weasyprint pandoc duti  # optional
 ```
 
 ## Design Decisions
@@ -52,7 +53,7 @@ Copy the default stylesheet to Application Support, then edit that copy:
 
 ```bash
 mkdir -p "$HOME/Library/Application Support/MarkdownToPDF"
-cp "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
+cp -n "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
   "$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
 ```
 

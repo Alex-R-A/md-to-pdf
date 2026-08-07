@@ -11,8 +11,18 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
-# Check for Xcode Command Line Tools (required for Homebrew)
-if ! xcode-select -p &> /dev/null; then
+# Add an existing standard Homebrew installation to PATH
+if ! command -v brew &> /dev/null; then
+    if [[ -x /opt/homebrew/bin/brew ]]; then
+        export PATH="/opt/homebrew/bin:$PATH"
+    elif [[ -x /usr/local/bin/brew ]]; then
+        export PATH="/usr/local/bin:$PATH"
+    fi
+fi
+
+# Xcode Command Line Tools are needed only when required packages must be installed
+if { ! command -v brew &> /dev/null || ! command -v pandoc &> /dev/null || ! command -v weasyprint &> /dev/null; } &&
+   ! xcode-select -p &> /dev/null; then
     echo "ERROR: Xcode Command Line Tools not installed."
     echo ""
     echo "To fix, run:"
@@ -249,6 +259,14 @@ output_already_used() {
     return 1
 }
 
+show_dialog() {
+    osascript - "$1" << 'MESSAGE_DIALOG'
+on run argv
+    display dialog (item 1 of argv) buttons {"OK"} with icon stop
+end run
+MESSAGE_DIALOG
+}
+
 for f in "$@"; do
     out="${f%.*}.pdf"
     if output_already_used "$out"; then
@@ -269,7 +287,9 @@ for f in "$@"; do
         elif mv -f "$temp_output_dir/output.pdf" "$out"; then
             rm -rf "$temp_output_dir"
             temp_output_dir=""
-            open -a Preview "$out"
+            if ! open -a Preview "$out"; then
+                show_dialog "PDF created at $out, but Preview could not be opened."
+            fi
             continue
         else
             errmsg="Could not replace the output PDF."
@@ -280,11 +300,7 @@ for f in "$@"; do
     fi
     [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
     temp_output_dir=""
-    osascript - "$errmsg" << 'ERROR_DIALOG'
-on run argv
-    display dialog ("PDF conversion failed: " & item 1 of argv) buttons {"OK"} with icon stop
-end run
-ERROR_DIALOG
+    show_dialog "PDF conversion failed: $errmsg"
 done
 SCRIPT
 if [[ $? -ne 0 ]]; then
@@ -407,8 +423,11 @@ if ! mv "$STAGED_APP" "$APP_DIR"; then
     exit 1
 fi
 INSTALL_COMPLETE=true
-rm -rf "$INSTALL_STAGE_DIR"
-INSTALL_STAGE_DIR=""
+if ! rm -rf "$INSTALL_STAGE_DIR"; then
+    echo "WARNING: Could not remove the previous app backup at: $INSTALL_STAGE_DIR"
+else
+    INSTALL_STAGE_DIR=""
+fi
 
 # Register with Launch Services
 if ! /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR"; then
