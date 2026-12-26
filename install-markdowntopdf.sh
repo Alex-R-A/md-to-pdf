@@ -347,17 +347,22 @@ if [[ "$WEASYPRINT_BIN" != /* || ! -x "$WEASYPRINT_BIN" ]]; then
     echo "ERROR: weasyprint must resolve to an absolute executable path."
     exit 1
 fi
-if [[ "$("$PANDOC_BIN" --help 2>&1)" != *"--embed-resources"* ]]; then
-    echo "ERROR: Installed pandoc does not support embedded resources."
-    echo "Upgrade it with: brew upgrade pandoc"
-    exit 1
-fi
 
-if [[ "$("$WEASYPRINT_BIN" --help 2>&1)" != *"--allowed-protocols"* ]]; then
-    echo "ERROR: Installed weasyprint does not support restricted resource protocols."
-    echo "Upgrade it with: brew upgrade weasyprint"
-    exit 1
-fi
+# Older versions convert plain text but fail on every document that contains an image
+require_version() {
+    local name="$1"
+    local minimum="$2"
+    local version="$3"
+    version="${version%%$'\n'*}"
+    version="${version##* }"
+    if [[ "$(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1)" != "$minimum" ]]; then
+        echo "ERROR: $name $minimum or later is required, but version ${version:-unknown} is installed."
+        echo "Upgrade it with: brew upgrade $name"
+        exit 1
+    fi
+}
+require_version pandoc 3.8 "$("$PANDOC_BIN" --version 2> /dev/null)"
+require_version weasyprint 68.1 "$("$WEASYPRINT_BIN" --version 2> /dev/null)"
 
 # Create app bundle
 echo "Creating $APP_DIR..."

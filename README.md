@@ -4,14 +4,19 @@ A macOS installer that creates a native app for converting Markdown files to PDF
 
 ## Requirements
 
-- macOS 15 or later (Apple Silicon or Intel)
+- macOS 15 or later on Apple Silicon. Intel Macs may work, but Homebrew no longer builds pandoc and weasyprint for them, so installing those can be very slow or fail.
 - Xcode Command Line Tools when Homebrew, pandoc, or weasyprint must be installed
+- pandoc 3.8 and weasyprint 68.1 or later, if they are already installed
 
 ## Installation
 
 ```bash
+git clone https://github.com/Alex-R-A/md-to-pdf.git
+cd md-to-pdf
 bash install-markdowntopdf.sh
 ```
+
+The cloned folder is not needed after installation. To update the app, pull the latest version and run the installer again.
 
 The installer will:
 1. Install Homebrew (if not present)
