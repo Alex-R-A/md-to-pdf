@@ -11,6 +11,16 @@ if [[ "$(uname)" != "Darwin" ]]; then
     exit 1
 fi
 
+# The converter files are copied from the folder that contains this installer
+SOURCE_DIR=$(unset CDPATH; cd "$(dirname "$0")" && pwd)
+SHARED_FILES=(md2pdf md2pdf.css safe-resources.lua)
+for shared_file in "${SHARED_FILES[@]}"; do
+    if [[ ! -f "$SOURCE_DIR/$shared_file" ]]; then
+        echo "ERROR: $shared_file is missing. Run the installer from the complete md-to-pdf folder."
+        exit 1
+    fi
+done
+
 APP_PARENT="$HOME/Applications"
 APP_DIR="$APP_PARENT/MarkdownToPDF.app"
 INSTALL_LOCK_FILE="$APP_PARENT/.MarkdownToPDF.install.lock"
@@ -75,7 +85,8 @@ app_bundle_is_valid() {
 
 new_app_bundle_is_valid() {
     app_bundle_is_valid "$1" &&
-        [[ -f "$1/Contents/Resources/safe-resources.lua" ]]
+        [[ -f "$1/Contents/Resources/safe-resources.lua" ]] &&
+        [[ -x "$1/Contents/Resources/md2pdf" ]]
 }
 
 stage_entries_are_known() {
@@ -348,21 +359,10 @@ if [[ "$WEASYPRINT_BIN" != /* || ! -x "$WEASYPRINT_BIN" ]]; then
     exit 1
 fi
 
-# Older versions convert plain text but fail on every document that contains an image
-require_version() {
-    local name="$1"
-    local minimum="$2"
-    local version="$3"
-    version="${version%%$'\n'*}"
-    version="${version##* }"
-    if [[ "$(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1)" != "$minimum" ]]; then
-        echo "ERROR: $name $minimum or later is required, but version ${version:-unknown} is installed."
-        echo "Upgrade it with: brew upgrade $name"
-        exit 1
-    fi
-}
-require_version pandoc 3.8 "$("$PANDOC_BIN" --version 2> /dev/null)"
-require_version weasyprint 68.1 "$("$WEASYPRINT_BIN" --version 2> /dev/null)"
+if ! tool_error=$(PANDOC_BIN="$PANDOC_BIN" WEASYPRINT_BIN="$WEASYPRINT_BIN" /bin/bash "$SOURCE_DIR/md2pdf" --check 2>&1); then
+    echo "ERROR: ${tool_error#md2pdf: }"
+    exit 1
+fi
 
 # Create app bundle
 echo "Creating $APP_DIR..."
@@ -469,28 +469,11 @@ if ! {
 cat << 'SCRIPT_HEADER'
 #!/bin/bash
 SCRIPT_HEADER
-printf 'pandoc_bin=%q\n' "$PANDOC_BIN"
-printf 'weasyprint_bin=%q\n' "$WEASYPRINT_BIN"
+printf 'export PANDOC_BIN=%q\n' "$PANDOC_BIN"
+printf 'export WEASYPRINT_BIN=%q\n' "$WEASYPRINT_BIN"
 cat << 'SCRIPT'
 
-css_path="$(dirname "$0")/md2pdf.css"
-custom_css_path="$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
-[[ -f "$custom_css_path" ]] && css_path="$custom_css_path"
-filter_path="$(dirname "$0")/safe-resources.lua"
-
-# Pandoc Markdown, adjusted to match GitHub where the two would drop or flatten content
-markdown_format="markdown+gfm_auto_identifiers+lists_without_preceding_blankline+autolink_bare_uris"
-markdown_format+="-blank_before_header-blank_before_blockquote-raw_tex-raw_attribute"
-
-err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
-temp_output_dir=""
-
-cleanup_conversion() {
-    rm -f "$err_log"
-    [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
-}
-trap cleanup_conversion EXIT
-
+converter="$(dirname "$0")/md2pdf"
 generated_outputs=()
 
 output_already_used() {
@@ -512,7 +495,6 @@ MESSAGE_DIALOG
 }
 
 for f in "$@"; do
-    source_dir=$(dirname "$f")
     name="${f##*/}"
     out="${f%"$name"}${name%.*}.pdf"
     if output_already_used "$out"; then
@@ -524,46 +506,15 @@ for f in "$@"; do
         done
     fi
     generated_outputs+=("$out")
-    if [[ ! -f "$f" ]]; then
-        errmsg="It is not a file."
-    elif [[ "$f" -ef "$out" ]]; then
-        errmsg="The PDF would overwrite the source file."
-    elif [[ -d "$out" ]]; then
-        errmsg="A folder already exists at $out."
-    elif ! temp_output_dir=$(mktemp -d "${out}.tmp.XXXXXX"); then
-        errmsg="Could not create temporary PDF beside the output file."
-    # Pandoc writes temporary files to the working directory, which is the read-only / for an app.
-    # The source directory is writable here and also makes relative links resolve correctly.
-    elif (cd "$source_dir" && "$pandoc_bin" "$f" -o "$temp_output_dir/output.pdf" \
-        --from="$markdown_format" \
-        --standalone \
-        --metadata=document-css=false \
-        --embed-resources \
-        --resource-path="$source_dir" \
-        --lua-filter="$filter_path" \
-        --pdf-engine="$weasyprint_bin" \
-        --pdf-engine-opt=--allowed-protocols=data \
-        --pdf-engine-opt="--stylesheet=$css_path") 2>"$err_log"; then
-        # A link to a missing heading is logged as an error but does not affect the page
-        errmsg=$(grep '^[[:space:]]*ERROR:' "$err_log" | grep -v 'ERROR: No anchor #' | head -c 500 | tr -d '\000-\011\013-\037')
-        if [[ -z "$errmsg" ]]; then
-            if mv -f "$temp_output_dir/output.pdf" "$out"; then
-                rm -rf "$temp_output_dir"
-                temp_output_dir=""
-                if ! open -a Preview "$out"; then
-                    show_dialog "PDF created at $out, but Preview could not be opened."
-                fi
-                continue
-            fi
-            errmsg="Could not replace the output PDF."
+    if [[ -d "$out" ]]; then
+        errmsg="A folder already exists at $out"
+    elif errmsg=$("$converter" "$f" "$out" 2>&1 > /dev/null); then
+        if ! open -a Preview "$out"; then
+            show_dialog "PDF created at $out, but Preview could not be opened."
         fi
-    else
-        errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
-        [[ -z "$errmsg" ]] && errmsg="Pandoc exited without an error message."
+        continue
     fi
-    [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
-    temp_output_dir=""
-    show_dialog "Could not convert ${name:-$f}: $errmsg"
+    show_dialog "Could not convert ${name:-$f}: ${errmsg#md2pdf: }"
 done
 SCRIPT
 } > "$TEMP_APP/Contents/Resources/convert.sh"; then
@@ -575,136 +526,15 @@ if ! chmod +x "$TEMP_APP/Contents/Resources/convert.sh"; then
     exit 1
 fi
 
-# Embed images and restrict raw HTML to tags that cannot load resources or run code
-if ! cat > "$TEMP_APP/Contents/Resources/safe-resources.lua" << 'LUAEOF'
-local function set_of(names)
-    local set = {}
-    for name in names:gmatch("%w+") do
-        set[name] = true
-    end
-    return set
-end
-
--- HTML tags that cannot load a resource or run code
-local safe_tags = set_of([[
-    a abbr b big blockquote br caption center cite code col colgroup dd del details dfn div dl dt em
-    figcaption figure font h1 h2 h3 h4 h5 h6 hr i ins kbd li mark ol p q s samp small span strike strong
-    sub summary sup table tbody td tfoot th thead tr tt u ul var
-]])
-
-local dropped_tags = set_of([[
-    audio base embed iframe link meta noscript object picture script source style svg template track video
-]])
-
--- Local images must stay inside the Markdown file's directory
-local function is_allowed(path)
-    local lower_path = path:lower()
-    local scheme = lower_path:match("^(%a[%w+.-]*):")
-    if scheme then
-        return scheme == "http" or scheme == "https" or scheme == "data"
-    end
-    local is_absolute = path:sub(1, 1) == "/"
-    local has_parent = ("/" .. path .. "/"):find("/../", 1, true)
-    local has_encoded_path = lower_path:match("%%2e") or lower_path:match("%%2f") or lower_path:match("%%5c")
-    return not (is_absolute or has_parent or has_encoded_path)
-end
-
--- pandoc.image is absent from older Pandoc versions and does not recognize BMP
-local function is_image(mime_type, contents)
-    if not (contents and mime_type and mime_type:match("^image/")) then
-        return false
-    end
-    return pandoc.image == nil or contents:sub(1, 2) == "BM" or pandoc.image.format(contents) ~= nil
-end
-
--- Embed the image, or leave visible text in its place when that is not possible
-function Image(image)
-    local path = image.src
-    if is_allowed(path) then
-        local ok, mime_type, contents = pcall(pandoc.mediabag.fetch, path)
-        if ok and is_image(mime_type, contents) then
-            pandoc.mediabag.insert(path, mime_type, contents)
-            return nil
-        end
-    end
-    local name = path:lower():match("^data:") and "embedded data" or path
-    return pandoc.Emph("[Image not included: " .. name .. "]")
-end
-
-local function filter_html(raw)
-    local tag = raw.text:match("^</?(%a%w*)[%s/>]")
-    tag = tag and tag:lower()
-    if raw.text:match("^<!") or dropped_tags[tag] then
-        return {}
-    end
-    if tag == "pre" then
-        -- Pandoc keeps a whole <pre> element as one raw block
-        return pandoc.read(raw.text, "html").blocks
-    end
-    if tag == "img" then
-        local images = {}
-        pandoc.read(raw.text, "html"):walk({ Image = function(image) images[1] = image end })
-        if images[1] then
-            return Image(images[1]) or images[1]
-        end
-    end
-    if safe_tags[tag] and raw.text:match("^<[^<]*>$") then
-        return nil
-    end
-    -- Not HTML, for example a <placeholder> in prose
-    return pandoc.Str(raw.text)
-end
-
-RawInline = filter_html
-
-function RawBlock(raw)
-    local result = filter_html(raw)
-    if pandoc.utils.type(result) == "Inline" then
-        return pandoc.Plain({ result })
-    end
-    return result
-end
-
--- Pandoc sizes the columns of wide tables by their dashes. Let the content decide, as on GitHub.
-function Table(table)
-    table.colspecs = table.colspecs:map(function(spec) return { spec[1], nil } end)
-    return table
-end
-
-function Meta(meta)
-    if meta.css ~= nil then
-        error("Document CSS metadata is not allowed", 0)
-    end
-end
-LUAEOF
-then
-    echo "ERROR: Failed to write resource filter."
-    exit 1
-fi
-
-# Create CSS file
-if ! cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
-body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 8pt; line-height: 1.5; overflow-wrap: break-word; }
-h1, h2, h3, h4, h5, h6 { margin-top: 1.2em; margin-bottom: 0.5em; font-weight: 600; }
-h1 { font-size: 16pt; } h2 { font-size: 13pt; } h3 { font-size: 11pt; }
-h4, h5, h6 { font-size: 9pt; }
-code, pre { font-family: "SF Mono", Menlo, monospace; font-size: 7pt; }
-pre { background: #f5f5f5; padding: 8px; border-radius: 4px; white-space: pre-wrap; }
-code { background: #f0f0f0; padding: 1px 4px; border-radius: 2px; overflow-wrap: anywhere; }
-pre code { background: none; padding: 0; }
-a { color: #0066cc; text-decoration: underline; overflow-wrap: anywhere; }
-blockquote { margin: 1em 0; padding-left: 1em; border-left: 3px solid #ccc; color: #555; }
-table { border-collapse: collapse; margin: 1em 0; }
-th, td { border: 1px solid #ddd; padding: 6px 10px; text-align: left; }
-th { background: #f5f5f5; font-weight: 600; }
-ul, ol { margin: 0.5em 0; padding-left: 1.5em; }
-hr { border: none; border-top: 1px solid #ddd; margin: 1.5em 0; }
-img { max-width: 100%; height: auto; }
-.task-list input[type="checkbox"] { display: inline-block; }
-.footnote-back { display: none; }
-CSSEOF
-then
-    echo "ERROR: Failed to write default stylesheet."
+# Add the converter shared with the md2pdf command
+for shared_file in "${SHARED_FILES[@]}"; do
+    if ! cp "$SOURCE_DIR/$shared_file" "$TEMP_APP/Contents/Resources/$shared_file"; then
+        echo "ERROR: Failed to copy $shared_file into the app."
+        exit 1
+    fi
+done
+if ! chmod 755 "$TEMP_APP/Contents/Resources/md2pdf"; then
+    echo "ERROR: Failed to make the converter executable."
     exit 1
 fi
 
@@ -734,7 +564,7 @@ if ! /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.local.markdowntopdf
 fi
 
 # Verify temp app was created correctly
-if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/convert.sh" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/safe-resources.lua" ]]; then
+if [[ ! -f "$TEMP_APP/Contents/Info.plist" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/convert.sh" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/md2pdf.css" ]] || [[ ! -f "$TEMP_APP/Contents/Resources/safe-resources.lua" ]] || [[ ! -x "$TEMP_APP/Contents/Resources/md2pdf" ]]; then
     echo "ERROR: Failed to create app bundle files."
     exit 1
 fi

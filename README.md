@@ -1,6 +1,6 @@
 # MarkdownToPDF
 
-A macOS installer that creates a native app for converting Markdown files to PDF. Double-click any `.md` file to convert and view it in Preview.
+A macOS installer that creates a native app for converting Markdown files to PDF. Double-click any `.md` file to convert and view it in Preview. The same converter also works as a terminal command, without installing the app.
 
 ## Requirements
 
@@ -16,7 +16,7 @@ cd md-to-pdf
 bash install-markdowntopdf.sh
 ```
 
-The cloned folder is not needed after installation. To update the app, pull the latest version and run the installer again.
+Run the installer from the cloned folder, because it copies the converter from there. The folder is not needed afterwards. To update the app, pull the latest version and run the installer again.
 
 The installer will:
 1. Install Homebrew (if not present)
@@ -34,6 +34,28 @@ If automatic file association fails, set manually:
 
 Double-click any `.md`, `.markdown`, or `.mdown` file, or drop files onto the app. The PDF is created in the same directory and opens in Preview.
 
+## Command Line
+
+`md2pdf` converts a file without installing the app. It does not open Preview or show dialogs. It needs pandoc and weasyprint:
+
+```bash
+brew install pandoc weasyprint
+```
+
+Run it from the cloned folder:
+
+```bash
+./md2pdf notes.md                     # creates notes.pdf beside notes.md
+./md2pdf notes.md ~/Desktop/out.pdf   # creates exactly this file
+./md2pdf notes.md ~/Desktop           # creates notes.pdf on the Desktop
+```
+
+It prints the path of the PDF. If the conversion fails, it prints the reason, exits with status 1, and leaves an existing PDF unchanged. The other files in the folder are part of the converter, so to use the command from anywhere, link to it instead of copying it:
+
+```bash
+ln -s "$PWD/md2pdf" "$(brew --prefix)/bin/md2pdf"
+```
+
 ## What Ends Up in the PDF
 
 - **Web images** are downloaded while converting, so opening a Markdown file contacts the servers its images point to. A server that does not respond delays the PDF by about 30 seconds per image.
@@ -44,7 +66,7 @@ Double-click any `.md`, `.markdown`, or `.mdown` file, or drop files onto the ap
 
 ## Tests
 
-Run these after changing the installer. They check the converter without installing anything or opening windows, and need poppler in addition to the installed tools:
+Run these after changing the converter or the installer. They check the command and the app's use of it without installing anything or opening windows, and need poppler in addition to the installed tools:
 
 ```bash
 brew install poppler
@@ -81,7 +103,9 @@ cp -n "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
   "$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
 ```
 
-The external stylesheet replaces the bundled default and survives app reinstalls without invalidating the app signature. CSS `url(...)` resources are blocked, and using one stops the conversion.
+If you use only the command, copy `md2pdf.css` from the cloned folder instead.
+
+The external stylesheet applies to the app and the command. It replaces the bundled default and survives app reinstalls without invalidating the app signature. CSS `url(...)` resources are blocked, and using one stops the conversion.
 
 Pages are A4 by default. For US Letter, add this to the stylesheet:
 

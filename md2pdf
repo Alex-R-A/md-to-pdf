@@ -1,0 +1,115 @@
+#!/bin/bash
+# Converts a Markdown file to PDF with pandoc and weasyprint.
+# The MarkdownToPDF app runs this same script.
+
+usage() {
+    cat << 'USAGE'
+Usage: md2pdf INPUT.md [OUTPUT]
+
+Converts a Markdown file to PDF and prints the path of the PDF.
+
+OUTPUT is a file name or an existing folder. Without it, the PDF is created
+beside the Markdown file. An existing PDF is replaced.
+
+  md2pdf --check   Check that pandoc and weasyprint are installed and new enough
+  md2pdf --help    Show this help
+USAGE
+}
+
+fail() {
+    echo "md2pdf: $1" >&2
+    exit 1
+}
+
+check_tool() {
+    local name="$1"
+    local tool="$2"
+    local minimum="$3"
+    local version
+    [[ -x "$tool" ]] || fail "$name is not installed. Install it with: brew install $name"
+    version=$("$tool" --version 2> /dev/null | head -n 1)
+    version="${version##* }"
+    if [[ "$(printf '%s\n' "$minimum" "$version" | sort -V | head -n 1)" != "$minimum" ]]; then
+        fail "$name $minimum or later is required, but version ${version:-unknown} is installed. Upgrade it with: brew upgrade $name"
+    fi
+}
+
+# Older versions convert plain text but fail on every document that contains an image
+check_tools() {
+    check_tool pandoc "$pandoc" 3.8
+    check_tool weasyprint "$weasyprint" 68.1
+}
+
+# The app sets these paths, because apps do not get the PATH of the terminal
+pandoc="${PANDOC_BIN:-$(command -v pandoc)}"
+weasyprint="${WEASYPRINT_BIN:-$(command -v weasyprint)}"
+
+case "$1" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --check)
+        check_tools
+        echo "pandoc and weasyprint are ready."
+        exit 0
+        ;;
+esac
+if [[ $# -lt 1 || $# -gt 2 || -z "$1" || "$1" == -* || "$2" == -* ]]; then
+    usage >&2
+    exit 2
+fi
+
+# Use absolute paths, because the conversion runs in a temporary directory
+unset CDPATH
+[[ -f "$1" ]] || fail "Not a file: $1"
+source_dir=$(cd "$(dirname "$1")" && pwd) || fail "Cannot open the folder of $1"
+name=$(basename "$1")
+input="$source_dir/$name"
+output="${2:-$source_dir/${name%.*}.pdf}"
+[[ -d "$output" ]] && output="${output%/}/${name%.*}.pdf"
+[[ -d "$output" ]] && fail "A folder already exists at $output"
+output_dir=$(cd "$(dirname "$output")" 2> /dev/null && pwd) || fail "Folder not found: $(dirname "$output")"
+output="$output_dir/$(basename "$output")"
+[[ "$input" -ef "$output" ]] && fail "The PDF would overwrite the source file."
+[[ -x "$pandoc" && -x "$weasyprint" ]] || check_tools
+
+resources=$(dirname "$(realpath "$0")")
+stylesheet="$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
+[[ -f "$stylesheet" ]] || stylesheet="$resources/md2pdf.css"
+
+# Pandoc Markdown, adjusted to match GitHub where the two would drop or flatten content
+markdown_format="markdown+gfm_auto_identifiers+lists_without_preceding_blankline+autolink_bare_uris"
+markdown_format+="-blank_before_header-blank_before_blockquote-raw_tex-raw_attribute"
+
+temp_dir=""
+trap '[[ -n "$temp_dir" ]] && rm -rf "$temp_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+temp_dir=$(mktemp -d "$output.tmp.XXXXXX" 2> /dev/null) || fail "Cannot write to the folder $output_dir"
+errors="$temp_dir/errors.log"
+
+# Pandoc writes temporary files to the working directory. The source folder can be read-only, so
+# work in the temporary directory and tell weasyprint what relative links refer to.
+if (cd "$temp_dir" && "$pandoc" "$input" -o output.pdf \
+    --from="$markdown_format" \
+    --standalone \
+    --metadata=document-css=false \
+    --embed-resources \
+    --resource-path="$source_dir" \
+    --lua-filter="$resources/safe-resources.lua" \
+    --pdf-engine="$weasyprint" \
+    --pdf-engine-opt=--allowed-protocols=data \
+    --pdf-engine-opt="--base-url=$source_dir/" \
+    --pdf-engine-opt="--stylesheet=$stylesheet") 2> "$errors"; then
+    # A link to a missing heading is logged as an error but does not affect the page
+    message=$(grep '^[[:space:]]*ERROR:' "$errors" | grep -v 'ERROR: No anchor #')
+else
+    message=$(< "$errors")
+    message="${message:-pandoc stopped without an error message.}"
+fi
+if [[ -n "$message" ]]; then
+    check_tools
+    fail "$(head -c 500 <<< "$message" | tr -d '\000-\011\013-\037')"
+fi
+mv -f "$temp_dir/output.pdf" "$output" || fail "Cannot replace $output"
+echo "$output"

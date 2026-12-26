@@ -1,9 +1,11 @@
 #!/bin/bash
-# Tests the converter that install-markdowntopdf.sh puts into the app.
+# Tests the md2pdf command and the way the app uses it.
 # Run: bash tests/test-converter.sh
 # Nothing is installed and no window opens. All files go to a temporary directory.
 
-installer="$(cd "$(dirname "$0")/.." && pwd)/install-markdowntopdf.sh"
+unset CDPATH
+project="$(cd "$(dirname "$0")/.." && pwd)"
+installer="$project/install-markdowntopdf.sh"
 for tool in pandoc weasyprint pdftotext python3; do
     if ! command -v "$tool" > /dev/null; then
         echo "ERROR: $tool is required. Install the tools with: brew install pandoc weasyprint poppler python3"
@@ -17,16 +19,12 @@ docs="$work/my docs"
 mkdir -p "$app" "$work/bin" "$work/web" "$work/home" "$docs/images" "$docs/my.project" "$docs/folder.pdf" \
     "$work/custom/Library/Application Support/MarkdownToPDF"
 
-# Build the app resources from the installer, so the tests always cover the shipped code
-heredoc() {
-    awk -v name="$1" '$0 == name { inside = 0 } inside { print } index($0, "<< \047" name "\047") { inside = 1 }' "$installer"
-}
+# Build the app resources the way the installer does
 {
-    printf '#!/bin/bash\npandoc_bin=%q\nweasyprint_bin=%q\n' "$(command -v pandoc)" "$(command -v weasyprint)"
-    heredoc SCRIPT
+    printf '#!/bin/bash\nexport PANDOC_BIN=%q\nexport WEASYPRINT_BIN=%q\n' "$(command -v pandoc)" "$(command -v weasyprint)"
+    awk '$0 == "SCRIPT" { inside = 0 } inside { print } $0 == "cat << \047SCRIPT\047" { inside = 1 }' "$installer"
 } > "$app/convert.sh"
-heredoc LUAEOF > "$app/safe-resources.lua"
-heredoc CSSEOF > "$app/md2pdf.css"
+cp "$project/md2pdf" "$project/md2pdf.css" "$project/safe-resources.lua" "$app/"
 printf '#!/bin/bash\necho "OPEN $3" >> "$LOG"\n' > "$work/bin/open"
 printf '#!/bin/bash\necho "DIALOG $2" >> "$LOG"\ncat > /dev/null\n' > "$work/bin/osascript"
 chmod +x "$app/convert.sh" "$work/bin/"*
@@ -82,7 +80,33 @@ convert custom "$work/custom" "$docs/custom.md" &
 # README comes before its folder: a wrong path for it would otherwise be corrected as a duplicate
 convert batch "$work/home" "$docs/my.project/README" "$docs/my.project/" "$docs/failing.md" "$docs/source.pdf" \
     "$docs/folder.md" "$docs/odd \"name\" \$x é.md" "$docs/same.md" "$docs/same.markdown" &
+# The command, run from a terminal. Results go to the log, the exit status to its last line.
+command_line() {
+    local log="$1"
+    shift
+    HOME="$work/home" "$@" > "$work/$log.log" 2>&1
+    echo "status $?" >> "$work/$log.log"
+}
+mkdir -p "$work/out" "$work/read only/sub" "$work/links" "$work/elsewhere/my docs"
+printf '%s\n' '# Title' '' '[relative](sub/other.md) ![x](local.svg)' > "$work/read only/notes.md"
+cp images/local.svg "$work/read only/"
+chmod 555 "$work/read only"
+ln -s "$project/md2pdf" "$work/links/md2pdf"
+printf '#!/bin/bash\necho "pandoc 3.7.0.2"\n' > "$work/links/old-pandoc"
+printf '#!/bin/bash\necho "pandoc 3.10"\n' > "$work/links/new-pandoc"
+chmod +x "$work/links/"*-pandoc
+command_line to-file "$project/md2pdf" "$work/read only/notes.md" "$work/out/exact name.pdf" &
+command_line to-folder "$work/links/md2pdf" same.md "$work/out" &
+(cd "$work" && CDPATH="$work/elsewhere" command_line relative "$project/md2pdf" "my docs/basic.md" out/relative.pdf) &
+command_line failure "$project/md2pdf" failing.md "$work/out/failing.pdf" &
 wait
+command_line no-input "$project/md2pdf" nothing.md
+command_line no-folder "$project/md2pdf" basic.md "$work/missing/a.pdf"
+command_line no-arguments "$project/md2pdf"
+command_line not-installed env PANDOC_BIN=/nonexistent "$project/md2pdf" basic.md "$work/out/never.pdf"
+command_line old-version env PANDOC_BIN="$work/links/old-pandoc" "$project/md2pdf" --check
+command_line new-version env PANDOC_BIN="$work/links/new-pandoc" "$project/md2pdf" --check
+chmod 755 "$work/read only"
 
 passed=0
 failed=0
@@ -106,12 +130,34 @@ font_size() { pdftohtml -xml -i -stdout "$1" | grep -q "<fontspec[^>]* size=\"$2
 word_at() { pdftotext -bbox "$1" - | sed -n "s/.*$3=\"\([0-9]*\).*>$2<.*/\1/p" | head -n 1; }
 less_than() { [[ -n "$1" && -n "$2" && "$1" -lt "$2" ]]; }
 all_glyphs_found() { [[ -s "$1" ]] && ! pdffonts "$1" | grep -q LastResort; }
-version_result() { (eval "$(sed -n '/^require_version() {/,/^}/p' "$installer")" && require_version pandoc "$1" "pandoc $2"); }
-rejects_version() { ! version_result "$1" "$2"; }
+link_target() { python3 -c '
+import re, sys, zlib
+data = open(sys.argv[1], "rb").read()
+parts = [data]
+for stream in re.findall(rb"stream\r?\n(.*?)endstream", data, re.S):
+    try: parts.append(zlib.decompress(stream))
+    except zlib.error: pass
+sys.exit(not any(sys.argv[2].encode() in part for part in parts))' "$1" "$2"; }
 
 check "installer has valid syntax" bash -n "$installer"
-check "accepts a newer version with a longer number" version_result 3.8 3.10
-check "rejects an older version" rejects_version 3.8 3.7.0.2
+
+# Command
+check "command prints the path of the PDF" logged to-file "$work/out/exact name.pdf"
+check "command creates the requested file from a read-only folder" shows "$work/out/exact name.pdf" "LOCALIMAGE"
+check "relative links point to the source folder" link_target "$work/out/exact name.pdf" "read%20only/sub/other.md"
+check "command writes into a folder, also through a link to it" test -s "$work/out/same.pdf"
+check "command accepts relative paths and ignores CDPATH" shows "$work/out/relative.pdf" "Real Title"
+check "command succeeds with status 0" logged to-file "status 0"
+check "failed conversion is reported with status 1" logged failure "status 1"
+check "failed conversion creates no PDF" test ! -e "$work/out/failing.pdf"
+check "missing input is reported" logged no-input "Not a file: nothing.md"
+check "missing output folder is reported" logged no-folder "Folder not found"
+check "missing arguments show the usage with status 2" logged no-arguments "status 2"
+check "missing pandoc is reported with the install command" logged not-installed "brew install pandoc"
+check "old pandoc is refused" logged old-version "pandoc 3.8 or later is required"
+check "newer pandoc with a longer number is accepted" logged new-version "status 0"
+
+# App
 check "converts when started in /" logged basic "OPEN $docs/basic.pdf"
 check "a dead heading link does not block the PDF" shows basic.pdf "Real Title"
 check "bundled stylesheet sets 8pt text" font_size basic.pdf 12
@@ -143,11 +189,11 @@ check "document stylesheet is refused" logged batch "Could not convert failing.m
 check "failed conversion keeps the old PDF" grep -q old failing.pdf
 check "source PDF is not overwritten" cmp source.pdf source.copy
 check "folder named like the output is reported" logged batch "A folder already exists"
-check "dropped folder is reported" logged batch "It is not a file"
+check "dropped folder is reported" logged batch "Not a file"
 check "special characters in a name work" test -s 'odd "name" $x é.pdf'
 check "file without extension stays in its folder" test -s my.project/README.pdf
 check "same-named sources get separate PDFs" test -s same.pdf -a -s same.markdown.pdf
-check "no temporary files are left" bash -c '[[ -z "$(find . -name "*.tmp.*" -o -name "toPdf*")" ]]'
+check "no temporary files are left" bash -c '[[ -z "$(find . ../out -name "*.tmp.*" -o -name "toPdf*")" ]]'
 
 echo "$passed passed, $failed failed"
 [[ "$failed" -eq 0 ]]
