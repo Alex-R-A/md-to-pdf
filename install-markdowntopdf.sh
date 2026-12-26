@@ -31,10 +31,19 @@ exec 9>>"$INSTALL_LOCK_FILE" || {
     echo "ERROR: Could not open installer lock."
     exit 1
 }
-if ! /usr/bin/lockf -s -t 0 9; then
-    echo "ERROR: Another MarkdownToPDF installer is running."
-    exit 1
-fi
+/usr/bin/lockf -s -t 0 9
+case $? in
+    0) ;;
+    75)
+        echo "ERROR: Another MarkdownToPDF installer is running."
+        exit 1
+        ;;
+    *)
+        # lockf accepts a file descriptor only on macOS 15 and later
+        echo "ERROR: Could not lock the installer. macOS 15 or later is required."
+        exit 1
+        ;;
+esac
 
 path_exists() {
     [[ -e "$1" || -L "$1" ]]
@@ -353,12 +362,9 @@ fi
 # Create app bundle
 echo "Creating $APP_DIR..."
 
-# Check if the app executable is currently running
-if [[ -d "$APP_DIR" ]]; then
-    if ! app_executable=$(app_bundle_executable "$APP_DIR"); then
-        echo "ERROR: Could not determine the installed app executable."
-        exit 1
-    fi
+# Check if the app executable is currently running. A bundle without a readable
+# executable name cannot be launched, so it is replaced without this check.
+if app_executable=$(app_bundle_executable "$APP_DIR"); then
     if ! process_list=$(ps -axww -o command=); then
         echo "ERROR: Could not inspect running processes."
         exit 1
@@ -420,7 +426,7 @@ cleanup_install() {
 trap cleanup_install EXIT
 trap 'exit 1' HUP INT TERM
 
-cat > "$TEMP_DIR/md2pdf.applescript" << 'APPLESCRIPT'
+if ! cat > "$TEMP_DIR/md2pdf.applescript" << 'APPLESCRIPT'
 on open theFiles
     set shellScript to (POSIX path of (path to me)) & "Contents/Resources/convert.sh"
     set shellCommand to quoted form of shellScript
@@ -437,7 +443,7 @@ on run
     display dialog "Drop .md files onto this app to convert to PDF." buttons {"OK"} default button "OK"
 end run
 APPLESCRIPT
-if [[ $? -ne 0 ]]; then
+then
     echo "ERROR: Failed to write AppleScript source."
     exit 1
 fi
@@ -466,6 +472,11 @@ css_path="$(dirname "$0")/md2pdf.css"
 custom_css_path="$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
 [[ -f "$custom_css_path" ]] && css_path="$custom_css_path"
 filter_path="$(dirname "$0")/safe-resources.lua"
+
+# Pandoc Markdown, adjusted to match GitHub where the two would drop or flatten content
+markdown_format="markdown+gfm_auto_identifiers+lists_without_preceding_blankline+autolink_bare_uris"
+markdown_format+="-blank_before_header-blank_before_blockquote-raw_tex-raw_attribute"
+
 err_log=$(mktemp "${TMPDIR:-/tmp}/md2pdf_err.XXXXXX") || exit 1
 temp_output_dir=""
 
@@ -496,7 +507,9 @@ MESSAGE_DIALOG
 }
 
 for f in "$@"; do
-    out="${f%.*}.pdf"
+    source_dir=$(dirname "$f")
+    name="${f##*/}"
+    out="${f%"$name"}${name%.*}.pdf"
     if output_already_used "$out"; then
         out="${f}.pdf"
         suffix=2
@@ -506,20 +519,37 @@ for f in "$@"; do
         done
     fi
     generated_outputs+=("$out")
-    resource_path=$(dirname "$f")
-    if ! temp_output_dir=$(mktemp -d "${out}.tmp.XXXXXX"); then
+    if [[ ! -f "$f" ]]; then
+        errmsg="It is not a file."
+    elif [[ "$f" -ef "$out" ]]; then
+        errmsg="The PDF would overwrite the source file."
+    elif [[ -d "$out" ]]; then
+        errmsg="A folder already exists at $out."
+    elif ! temp_output_dir=$(mktemp -d "${out}.tmp.XXXXXX"); then
         errmsg="Could not create temporary PDF beside the output file."
-    elif "$pandoc_bin" "$f" -o "$temp_output_dir/output.pdf" --pdf-engine="$weasyprint_bin" --pdf-engine-opt=--allowed-protocols=data --pdf-engine-opt="--stylesheet=$css_path" --embed-resources --standalone --lua-filter="$filter_path" --resource-path="$resource_path" -f markdown+gfm_auto_identifiers-raw_html-raw_attribute 2>"$err_log"; then
-        if grep -q '^[[:space:]]*ERROR:' "$err_log"; then
-            errmsg=$(head -c 500 "$err_log" | tr -d '\000-\011\013-\037')
-        elif mv -f "$temp_output_dir/output.pdf" "$out"; then
-            rm -rf "$temp_output_dir"
-            temp_output_dir=""
-            if ! open -a Preview "$out"; then
-                show_dialog "PDF created at $out, but Preview could not be opened."
+    # Pandoc writes temporary files to the working directory, which is the read-only / for an app.
+    # The source directory is writable here and also makes relative links resolve correctly.
+    elif (cd "$source_dir" && "$pandoc_bin" "$f" -o "$temp_output_dir/output.pdf" \
+        --from="$markdown_format" \
+        --standalone \
+        --metadata=document-css=false \
+        --embed-resources \
+        --resource-path="$source_dir" \
+        --lua-filter="$filter_path" \
+        --pdf-engine="$weasyprint_bin" \
+        --pdf-engine-opt=--allowed-protocols=data \
+        --pdf-engine-opt="--stylesheet=$css_path") 2>"$err_log"; then
+        # A link to a missing heading is logged as an error but does not affect the page
+        errmsg=$(grep '^[[:space:]]*ERROR:' "$err_log" | grep -v 'ERROR: No anchor #' | head -c 500 | tr -d '\000-\011\013-\037')
+        if [[ -z "$errmsg" ]]; then
+            if mv -f "$temp_output_dir/output.pdf" "$out"; then
+                rm -rf "$temp_output_dir"
+                temp_output_dir=""
+                if ! open -a Preview "$out"; then
+                    show_dialog "PDF created at $out, but Preview could not be opened."
+                fi
+                continue
             fi
-            continue
-        else
             errmsg="Could not replace the output PDF."
         fi
     else
@@ -528,7 +558,7 @@ for f in "$@"; do
     fi
     [[ -n "$temp_output_dir" ]] && rm -rf "$temp_output_dir"
     temp_output_dir=""
-    show_dialog "PDF conversion failed: $errmsg"
+    show_dialog "Could not convert ${name:-$f}: $errmsg"
 done
 SCRIPT
 } > "$TEMP_APP/Contents/Resources/convert.sh"; then
@@ -540,49 +570,124 @@ if ! chmod +x "$TEMP_APP/Contents/Resources/convert.sh"; then
     exit 1
 fi
 
-# Reject image targets that can escape the Markdown file's directory or fetch URLs
-cat > "$TEMP_APP/Contents/Resources/safe-resources.lua" << 'LUAEOF'
+# Embed images and restrict raw HTML to tags that cannot load resources or run code
+if ! cat > "$TEMP_APP/Contents/Resources/safe-resources.lua" << 'LUAEOF'
+local function set_of(names)
+    local set = {}
+    for name in names:gmatch("%w+") do
+        set[name] = true
+    end
+    return set
+end
+
+-- HTML tags that cannot load a resource or run code
+local safe_tags = set_of([[
+    a abbr b big blockquote br caption center cite code col colgroup dd del details dfn div dl dt em
+    figcaption figure font h1 h2 h3 h4 h5 h6 hr i ins kbd li mark ol p q s samp small span strike strong
+    sub summary sup table tbody td tfoot th thead tr tt u ul var
+]])
+
+local dropped_tags = set_of([[
+    audio base embed iframe link meta noscript object picture script source style svg template track video
+]])
+
+-- Local images must stay inside the Markdown file's directory
+local function is_allowed(path)
+    local lower_path = path:lower()
+    local scheme = lower_path:match("^(%a[%w+.-]*):")
+    if scheme then
+        return scheme == "http" or scheme == "https" or scheme == "data"
+    end
+    local is_absolute = path:sub(1, 1) == "/"
+    local has_parent = ("/" .. path .. "/"):find("/../", 1, true)
+    local has_encoded_path = lower_path:match("%%2e") or lower_path:match("%%2f") or lower_path:match("%%5c")
+    return not (is_absolute or has_parent or has_encoded_path)
+end
+
+-- pandoc.image is absent from older Pandoc versions and does not recognize BMP
+local function is_image(mime_type, contents)
+    if not (contents and mime_type and mime_type:match("^image/")) then
+        return false
+    end
+    return pandoc.image == nil or contents:sub(1, 2) == "BM" or pandoc.image.format(contents) ~= nil
+end
+
+-- Embed the image, or leave visible text in its place when that is not possible
 function Image(image)
     local path = image.src
-    local lower_path = path:lower()
-    local has_scheme = lower_path:match("^%a[%w+.-]*:")
-    local is_absolute = path:sub(1, 1) == "/" or path:sub(1, 2) == "//"
-    local has_parent = path == ".." or path:match("^%.%./") or path:match("/%.%./") or path:match("/%.%.$")
-    local has_encoded_path = lower_path:match("%%2e") or lower_path:match("%%2f") or lower_path:match("%%5c")
-
-    if has_scheme or is_absolute or has_parent or has_encoded_path then
-        error("Blocked unsafe image path: " .. path)
+    if is_allowed(path) then
+        local ok, mime_type, contents = pcall(pandoc.mediabag.fetch, path)
+        if ok and is_image(mime_type, contents) then
+            pandoc.mediabag.insert(path, mime_type, contents)
+            return nil
+        end
     end
+    local name = path:lower():match("^data:") and "embedded data" or path
+    return pandoc.Emph("[Image not included: " .. name .. "]")
+end
 
-    local ok, mime_type, contents = pcall(pandoc.mediabag.fetch, path)
-    if not ok or mime_type == nil or contents == nil then
-        error("Could not read image resource: " .. path)
+local function filter_html(raw)
+    local tag = raw.text:match("^</?(%a%w*)[%s/>]")
+    tag = tag and tag:lower()
+    if raw.text:match("^<!") or dropped_tags[tag] then
+        return {}
     end
-    pandoc.mediabag.insert(path, mime_type, contents)
+    if tag == "pre" then
+        -- Pandoc keeps a whole <pre> element as one raw block
+        return pandoc.read(raw.text, "html").blocks
+    end
+    if tag == "img" then
+        local images = {}
+        pandoc.read(raw.text, "html"):walk({ Image = function(image) images[1] = image end })
+        if images[1] then
+            return Image(images[1]) or images[1]
+        end
+    end
+    if safe_tags[tag] and raw.text:match("^<[^<]*>$") then
+        return nil
+    end
+    -- Not HTML, for example a <placeholder> in prose
+    return pandoc.Str(raw.text)
+end
+
+RawInline = filter_html
+
+function RawBlock(raw)
+    local result = filter_html(raw)
+    if pandoc.utils.type(result) == "Inline" then
+        return pandoc.Plain({ result })
+    end
+    return result
+end
+
+-- Pandoc sizes the columns of wide tables by their dashes. Let the content decide, as on GitHub.
+function Table(table)
+    table.colspecs = table.colspecs:map(function(spec) return { spec[1], nil } end)
+    return table
 end
 
 function Meta(meta)
     if meta.css ~= nil then
-        error("Document CSS metadata is not allowed")
+        error("Document CSS metadata is not allowed", 0)
     end
 end
 LUAEOF
-if [[ $? -ne 0 ]]; then
+then
     echo "ERROR: Failed to write resource filter."
     exit 1
 fi
 
 # Create CSS file
-cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
-body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 8pt; line-height: 1.5; }
+if ! cat > "$TEMP_APP/Contents/Resources/md2pdf.css" << 'CSSEOF'
+body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 8pt; line-height: 1.5; overflow-wrap: break-word; }
 h1, h2, h3, h4, h5, h6 { margin-top: 1.2em; margin-bottom: 0.5em; font-weight: 600; }
 h1 { font-size: 16pt; } h2 { font-size: 13pt; } h3 { font-size: 11pt; }
 h4, h5, h6 { font-size: 9pt; }
 code, pre { font-family: "SF Mono", Menlo, monospace; font-size: 7pt; }
-pre { background: #f5f5f5; padding: 8px; border-radius: 4px; }
-code { background: #f0f0f0; padding: 1px 4px; border-radius: 2px; }
+pre { background: #f5f5f5; padding: 8px; border-radius: 4px; white-space: pre-wrap; }
+code { background: #f0f0f0; padding: 1px 4px; border-radius: 2px; overflow-wrap: anywhere; }
 pre code { background: none; padding: 0; }
-a { color: #0066cc; text-decoration: underline; }
+a { color: #0066cc; text-decoration: underline; overflow-wrap: anywhere; }
 blockquote { margin: 1em 0; padding-left: 1em; border-left: 3px solid #ccc; color: #555; }
 table { border-collapse: collapse; margin: 1em 0; }
 th, td { border: 1px solid #ddd; padding: 6px 10px; text-align: left; }
@@ -590,8 +695,10 @@ th { background: #f5f5f5; font-weight: 600; }
 ul, ol { margin: 0.5em 0; padding-left: 1.5em; }
 hr { border: none; border-top: 1px solid #ddd; margin: 1.5em 0; }
 img { max-width: 100%; height: auto; }
+.task-list input[type="checkbox"] { display: inline-block; }
+.footnote-back { display: none; }
 CSSEOF
-if [[ $? -ne 0 ]]; then
+then
     echo "ERROR: Failed to write default stylesheet."
     exit 1
 fi
@@ -698,17 +805,16 @@ fi
 
 # Set as default handler for markdown files
 if command -v duti &> /dev/null; then
-    echo "Setting MarkdownToPDF as default for .md files..."
+    echo "Setting MarkdownToPDF as default for Markdown files..."
     association_failed=false
-    if ! duti -s com.local.markdowntopdf .md all; then
-        association_failed=true
-    fi
-    if ! duti -s com.local.markdowntopdf .markdown all; then
-        association_failed=true
-    fi
-    if ! duti -s com.local.markdowntopdf .mdown all; then
-        association_failed=true
-    fi
+    for extension in md markdown mdown; do
+        # duti cannot set .mdown, which has no registered macOS type, but the app's own
+        # declaration already makes it the handler there. Check the result before warning.
+        if ! duti -s com.local.markdowntopdf ".$extension" all 2> /dev/null &&
+           [[ "$(duti -x "$extension" 2> /dev/null)" != *com.local.markdowntopdf* ]]; then
+            association_failed=true
+        fi
+    done
     if [[ "$association_failed" == true ]]; then
         echo "WARNING: Could not set all Markdown file associations."
         echo "Use the manual steps below to finish configuration."

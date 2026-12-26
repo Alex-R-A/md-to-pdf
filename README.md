@@ -4,7 +4,7 @@ A macOS installer that creates a native app for converting Markdown files to PDF
 
 ## Requirements
 
-- macOS (Apple Silicon or Intel)
+- macOS 15 or later (Apple Silicon or Intel)
 - Xcode Command Line Tools when Homebrew, pandoc, or weasyprint must be installed
 
 ## Installation
@@ -27,7 +27,15 @@ If automatic file association fails, set manually:
 
 ## Usage
 
-Double-click any `.md`, `.markdown`, or `.mdown` file. The PDF is created in the same directory and opens in Preview.
+Double-click any `.md`, `.markdown`, or `.mdown` file, or drop files onto the app. The PDF is created in the same directory and opens in Preview.
+
+## What Ends Up in the PDF
+
+- **Web images** are downloaded while converting, so opening a Markdown file contacts the servers its images point to. A server that does not respond delays the PDF by about 30 seconds per image.
+- **Local images** must be in the Markdown file's folder or below it. Absolute paths and `../` are not read.
+- **Images that cannot be included** are replaced by visible text such as `[Image not included: images/logo.png]`.
+- **HTML comments** are hidden. Common formatting tags such as `<br>`, `<kbd>`, `<details>`, and `<img>` work. Scripts, styles, iframes, and media tags are removed.
+- **Relative links** point to the files on this Mac, so they contain the full local path, including your user name. Keep this in mind when sharing the PDF.
 
 ## Uninstall
 
@@ -46,7 +54,8 @@ The following behaviors are intentional:
 - **No uninstall command**: Removal is straightforward enough to not warrant a dedicated uninstaller.
 - **Silent stderr on success**: Successful conversions suppress warnings to avoid noisy output. Errors are shown in a dialog on failure.
 - **Hardcoded font sizes** (8pt body, 7pt code): Dynamic sizing produced inconsistent results across documents.
-- **PDF overwrite without warning**: The workflow prioritizes speed. The source `.md` file is never modified.
+- **PDF overwrite without warning**: The workflow prioritizes speed. The source file is never modified, and an existing PDF is kept if the conversion fails.
+- **No document stylesheets**: A `css` entry in a document's metadata stops the conversion. Use the customization below instead.
 
 ## Customization
 
@@ -58,4 +67,10 @@ cp -n "$HOME/Applications/MarkdownToPDF.app/Contents/Resources/md2pdf.css" \
   "$HOME/Library/Application Support/MarkdownToPDF/md2pdf.css"
 ```
 
-The external stylesheet overrides the bundled default and survives app reinstalls without invalidating the app signature. CSS `url(...)` resources are blocked; use declarations that do not load files or network resources.
+The external stylesheet replaces the bundled default and survives app reinstalls without invalidating the app signature. CSS `url(...)` resources are blocked, and using one stops the conversion.
+
+Pages are A4 by default. For US Letter, add this to the stylesheet:
+
+```css
+@page { size: Letter; }
+```
