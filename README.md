@@ -42,6 +42,15 @@ Double-click any `.md`, `.markdown`, or `.mdown` file, or drop files onto the ap
 - **HTML comments** are hidden. Common formatting tags such as `<br>`, `<kbd>`, `<details>`, and `<img>` work. Scripts, styles, iframes, and media tags are removed.
 - **Relative links** point to the files on this Mac, so they contain the full local path, including your user name. Keep this in mind when sharing the PDF.
 
+## Tests
+
+Run these after changing the installer. They check the converter without installing anything or opening windows, and need poppler in addition to the installed tools:
+
+```bash
+brew install poppler
+bash tests/test-converter.sh
+```
+
 ## Uninstall
 
 Remove the app manually. Remove customization and Homebrew packages only if they are no longer needed elsewhere:
